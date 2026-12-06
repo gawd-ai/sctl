@@ -98,6 +98,11 @@ Options:
       --config <PATH>      The agent's config, for its [obd] section and its
                            state directory, where the lock file and obd.link
                            are (default: $SCTL_AGENT_CONFIG)
+      --unpin              Forget obd.link before the run, under the lock:
+                           the run searches (ATSP0) as with no pin, and pins
+                           what answers. For an adapter moved to a vehicle on
+                           another protocol, whose pinned runs end
+                           no_car_answer
 
 Before anything reaches the car, the bus is identified: the link declared,
 then the voltage at the port read with ATRV, which the adapter answers
@@ -109,8 +114,10 @@ adapter does not hold it so (the run after a search, which leaves the
 adapter automatic, sends it once); the protocol search (ATSP0) runs only
 without a pin. Only another VIN read whole drops the pin (vin_changed); an
 answer that holds none the agent can read whole ends the run vin_unread and
-keeps it. A CAN ERROR, BUS ERROR or BUFFER FULL in an answer ends the run,
-whatever else the answer holds.
+keeps it, and so does a run that gets no answer, since a sleeping car gives
+none: only a person's --unpin drops a pin that no longer fits. A CAN ERROR,
+BUS ERROR or BUFFER FULL in an answer ends the run, whatever else the answer
+holds.
 
 Read only: the adapter is sent only its own setup and query commands from a
 fixed list, and the car only requests of services 01, 02, 03, 07, 09 and 0A.
@@ -122,10 +129,10 @@ Output: one JSON object; its errors are codes, never the adapter's text.
 Exit 0 done; 1 failed (`error` says why: no_adapter, several_adapters,
 unsupported_chip, open_failed, claim_failed, no_prompt, setup_failed,
 voltage_unread, no_vehicle_power, no_car_answer, bus_mismatch, vin_changed,
-vin_unread, config_invalid, config_unreadable, lock_failed); 2 usage,
-link_required among it (no --link and no link in [obd]); 3 refused
-(`refused` is held or tty_held, another run or program holds the adapter,
-or unsupported_vehicle, above 18 V; nothing was sent to the car)."
+vin_unread, unpin_failed, config_invalid, config_unreadable, lock_failed);
+2 usage, link_required among it (no --link and no link in [obd]); 3
+refused (`refused` is held or tty_held, another run or program holds the
+adapter, or unsupported_vehicle, above 18 V; nothing was sent to the car)."
 }
 
 /// What a run does.
@@ -150,6 +157,8 @@ pub struct Options {
     pub config: Option<String>,
     pub connect: Option<String>,
     pub idle_secs: Option<u64>,
+    /// `--unpin`: forget `obd.link` before the run.
+    pub unpin: bool,
 }
 
 fn value_of(
@@ -214,6 +223,8 @@ pub fn parse(args: &[String]) -> Result<(Verb, Options), String> {
                 options.timeout_ms = Some(ms);
             }
             "--config" => options.config = Some(value_of(&mut iter, arg, flag)?),
+            "--unpin" if arg == flag => options.unpin = true,
+            "--unpin" => return Err("--unpin takes no value".into()),
             "--connect" => options.connect = Some(value_of(&mut iter, arg, flag)?),
             "--idle-secs" => {
                 let v = value_of(&mut iter, arg, flag)?;
@@ -236,6 +247,9 @@ pub fn parse(args: &[String]) -> Result<(Verb, Options), String> {
         Some("bridge") if !names.is_empty() => return Err("bridge takes no arguments".into()),
         Some("bridge") if options.link.is_some() => {
             return Err("bridge takes no --link: the far side drives the adapter".into());
+        }
+        Some("bridge") if options.unpin => {
+            return Err("bridge takes no --unpin: it reads no pin".into());
         }
         Some("bridge") => Verb::Bridge {
             connect: options
@@ -595,6 +609,7 @@ fn run(verb: &Verb, options: &Options) -> (Value, i32) {
         link,
         state_dir: dir,
         adapter_serial: adapter.serial.clone(),
+        unpin: options.unpin,
     };
     session(usb, chip, verb, &plan, timing, out)
 }
@@ -828,6 +843,8 @@ pub struct Plan {
     pub state_dir: PathBuf,
     /// The adapter's serial string, which a pin must name.
     pub adapter_serial: Option<String>,
+    /// `--unpin`: `obd.link` is removed before anything is sent.
+    pub unpin: bool,
 }
 
 /// The speeds to try: `--baud` alone, else the pin's first, then the rest.
@@ -868,6 +885,14 @@ fn drive<T: Transport>(
     plan: &Plan,
     out: &mut Map<String, Value>,
 ) -> Result<(), Ended> {
+    // A person's --unpin: the one way past a pin that no longer fits, since
+    // a pinned run that gets no answer keeps it. Before anything is sent;
+    // the run's lock is held.
+    if plan.unpin {
+        pin::remove(&plan.state_dir)
+            .map_err(|e| Ended::Failed("unpin_failed", json!(e.kind().to_string())))?;
+        out.insert("unpinned".into(), json!(true));
+    }
     let pin = pin::read(&plan.state_dir);
     let mine = safety::usable_pin(pin.as_ref(), plan.adapter_serial.as_deref()).cloned();
     let bauds = speeds(plan.baud, mine.as_ref().map(|p| p.baud));
@@ -1136,6 +1161,7 @@ mod tests {
                 link: Link::J1962,
                 state_dir: self.0.clone(),
                 adapter_serial: Some(SERIAL.into()),
+                unpin: false,
             }
         }
 
@@ -1154,12 +1180,27 @@ mod tests {
             verb: &Verb,
             baud: Option<u32>,
         ) -> (Value, i32, Vec<String>) {
-            let seen = adapter.seen();
-            let (v, code) = session(adapter, FT_X, verb, &self.plan(baud), fast(), Map::new());
-            let seen = seen.lock().unwrap();
-            every_line_allowed(&seen);
-            (v, code, seen.lines.clone())
+            run_session(adapter, verb, &self.plan(baud))
         }
+
+        /// A run with --unpin.
+        fn run_unpin(&self, adapter: FakeAdapter, verb: &Verb) -> (Value, i32, Vec<String>) {
+            let plan = Plan {
+                unpin: true,
+                ..self.plan(None)
+            };
+            run_session(adapter, verb, &plan)
+        }
+    }
+
+    /// A session over `adapter`: its answer, its exit code and every line
+    /// the adapter took, each one the allow-list builds.
+    fn run_session(adapter: FakeAdapter, verb: &Verb, plan: &Plan) -> (Value, i32, Vec<String>) {
+        let seen = adapter.seen();
+        let (v, code) = session(adapter, FT_X, verb, plan, fast(), Map::new());
+        let seen = seen.lock().unwrap();
+        every_line_allowed(&seen);
+        (v, code, seen.lines.clone())
     }
 
     impl Drop for Bench {
@@ -1879,6 +1920,60 @@ mod tests {
         assert_eq!(v["values"][0]["value"], json!(50.0));
     }
 
+    /// An adapter moved to a vehicle on another protocol: every pinned run
+    /// ends no_car_answer and keeps the pin, as a sleeping car's would. A
+    /// person's --unpin forgets it before the run, which then searches once
+    /// and pins what answers.
+    #[test]
+    fn unpin_is_the_way_past_a_pin_that_no_longer_fits() {
+        let bench = Bench::new();
+        bench.pin_with(Protocol::P6, 38_400, SERIAL, Some(VIN));
+        let memory = fake::Memory::holding(false, 6);
+        // The vehicle answers on 3 (ISO 9141-2): on 6 its bus is silent.
+        let car = || can_car(38_400).on_protocol(3).with_memory(&memory);
+        for _ in 0..2 {
+            let (v, code, lines) = bench.run(car(), &Verb::Dtc, None);
+            assert_eq!(code, EXIT_FAILED, "{v}");
+            assert_eq!(v["error"], json!("no_car_answer"));
+            assert_eq!(requests(&lines), ["0902"]);
+            assert_eq!(bench.pin().map(|p| p.protocol), Some(6));
+        }
+        let (v, code, lines) = bench.run_unpin(car(), &Verb::Dtc);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["unpinned"], json!(true));
+        assert_eq!(v["pinned"], json!(false));
+        assert_eq!(protocol_sets(&lines), ["ATSP0"]);
+        assert!(position(&lines, "ATRV") < position(&lines, "ATSP0"));
+        assert_eq!(requests(&lines)[0], "0100");
+        assert_eq!(v["pin"], json!("written"));
+        assert_eq!(bench.pin().map(|p| p.protocol), Some(3));
+        // With no pin there, --unpin changes nothing.
+        let other = Bench::new();
+        let (v, code, _) = other.run_unpin(can_car(38_400), &Verb::Dtc);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["pin"], json!("written"));
+    }
+
+    /// A pin --unpin cannot remove ends the run before anything is sent: a
+    /// run that went on would use it.
+    #[test]
+    fn an_unpin_that_fails_sends_nothing() {
+        let bench = Bench::new();
+        std::fs::create_dir(bench.0.join(pin::FILE)).unwrap();
+        std::fs::write(bench.0.join(pin::FILE).join("x"), "x").unwrap();
+        let car = can_car(38_400);
+        let seen = car.seen();
+        let plan = Plan {
+            unpin: true,
+            ..bench.plan(None)
+        };
+        let (v, code) = session(car, FT_X, &Verb::Dtc, &plan, fast(), Map::new());
+        assert_eq!(code, EXIT_FAILED, "{v}");
+        assert_eq!(v["error"], json!("unpin_failed"));
+        assert!(v.get("unpinned").is_none(), "{v}");
+        assert!(seen.lock().unwrap().lines.is_empty());
+    }
+
     /// Without --link or a link in [obd]: exit 2, link_required, before the
     /// lock, the scan or the adapter. The section's own reason is named.
     #[test]
@@ -1991,6 +2086,7 @@ mod tests {
         assert!(parse(&args(&["bridge"])).is_err());
         assert!(parse(&args(&["bridge", "--connect", "h:1", "extra"])).is_err());
         assert!(parse(&args(&["bridge", "--connect", "h:1", "--idle-secs", "5"])).is_err());
+        assert!(parse(&args(&["bridge", "--connect", "h:1", "--unpin"])).is_err());
     }
 
     #[test]
@@ -2000,6 +2096,9 @@ mod tests {
             Ok((Verb::Probe, Options::default()))
         );
         assert_eq!(parse(&args(&["dtc"])).unwrap().0, Verb::Dtc);
+        assert!(parse(&args(&["dtc", "--unpin"])).unwrap().1.unpin);
+        assert!(!parse(&args(&["dtc"])).unwrap().1.unpin);
+        assert!(parse(&args(&["dtc", "--unpin=1"])).is_err());
         assert_eq!(
             parse(&args(&["read", "speed", "rpm", "0x2F", "speed"]))
                 .unwrap()

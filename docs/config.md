@@ -377,5 +377,10 @@ vehicle is not served on `j1962`) and below 6 V (`no_vehicle_power`), read
 with `ATRV` before anything reaches the vehicle. The protocol a vehicle
 answered on is remembered in `<state_dir>/obd.link` with the adapter's
 serial string and the vehicle's VIN, so a later run sends the adapter no
-protocol search. The section is written by the unit's installer; no route
-of the agent writes it.
+protocol search. Only another VIN read whole drops it; a pinned run that
+gets no answer keeps it, since a sleeping vehicle gives none. So an adapter
+moved to a vehicle on another protocol ends every pinned run
+`no_car_answer`: a person's `sctl obd probe --link j1962 --unpin` removes
+`obd.link` under the run's lock before anything is sent, and that run
+searches once and pins what answers. The section is written by the unit's
+installer; no route of the agent writes it.
