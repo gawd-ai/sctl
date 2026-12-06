@@ -205,10 +205,16 @@ unit runs: they are never resumed or dropped. One whose SHA-256 is the
 manifest's (a role the release did not change) is kept and nothing is
 fetched for it; the others are replaced by the staged files, each renamed onto
 its boot cache name once every file matched, just before the hand-off. Until
-then `/tmp` holds both sets. The stages of other versions are removed, and so
-is what the stage of an agent before 0.6.15 left in the cache itself (its
-helper's copy of the binary, its plan, its log, its `ramboot.conf.new`, its
-lock) once no helper holds that lock.
+then `/tmp`, which is RAM, holds both sets, and the helper's copy of the agent
+is made at that peak: the stage asks for the room for every byte still to
+fetch and for that copy, with `min_free_kb` kept free, once before the first
+byte, and its `no_space` names each part. A refusal for room, or one this code
+did not foresee (`internal`), removes the version's stage, so nothing stays
+pinned in RAM until the next request; a cut download keeps it, to resume, and
+so does a check that refused some files. The stages of other versions are
+removed, and so is what the stage of an agent before 0.6.15 left in the cache
+itself (its helper's copy of the binary, its plan, its log, its
+`ramboot.conf.new`, its lock) once no helper holds that lock.
 
 An agent with no `install.json` reports `layout: null` and refuses to upgrade
 ("no install.json: this device was installed before 0.6.7"). The last hand
@@ -405,15 +411,17 @@ finished state (the fleet does not need it; it is for a person at the box).
    into `rollback_dir` (replacing an older set), plus `sctl.toml`. On
    `ramboot`, the current `ramboot.conf`.
 6. **Hand off to the helper.** The running binary copies itself to the
-   stage (`<stage>/helper`). On `ramboot`, each staged file is then renamed
-   onto its boot cache name (a rename that fails ends the request
-   `not_applied`, `internal`). Then the agent waits for any Infra recovery run
+   stage (`<stage>/helper`). Then the agent waits for any Infra recovery run
    in progress to end, at most the run's own 300 s limit (ADR-010), still
    in `phase: staging`: the helper's restart ends the agent and a run with
    it, and a run may be a power cycle between off and on. A run begun after
    the hand-off can still be cut, and the next start logs it with its
    outcome unknown; `sctl upgrade` from a shell is another process and does
-   not wait. Then the agent writes `phase: applying` to the state file,
+   not wait. On `ramboot`, each staged file is then renamed onto its boot
+   cache name (a rename that fails ends the request `not_applied`,
+   `internal`), so through the wait the cache holds the set `ramboot.conf`
+   names, and an agent respawned meanwhile starts from it with nothing to
+   fetch (0.6.15). Then the agent writes `phase: applying` to the state file,
    pushes it, and starts `helper upgrade-apply --stage <stage>` detached:
    its own session (`setsid`), stdio to the stage's `log`, and on the `systemd`
    layout through `systemd-run --collect --unit sctl-upgrade-<version>` so it

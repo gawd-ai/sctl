@@ -597,6 +597,70 @@ fn boot_cache_holds(install: &InstallInfo, file: &ArtifactFile) -> bool {
             .is_some_and(|cached| cache_disposition(cached, file.size, &file.sha256) == Cache::Keep)
 }
 
+/// On `ramboot` the stage is in RAM (`/tmp`), beside the boot cache's set
+/// until the renames, and the helper's copy of the agent is made there at
+/// that peak: the room for every byte still to fetch and for that copy, with
+/// `min_free_kb` kept free, is asked for once, before the first byte. `held`
+/// says, per file, whether the boot cache holds it already.
+fn ramboot_room(
+    install: &InstallInfo,
+    files: &[ArtifactFile],
+    held: &[bool],
+    stage: &Path,
+) -> Result<(), Refusal> {
+    let kb = |bytes: u64| bytes.div_ceil(1024);
+    let fetch: u64 = files
+        .iter()
+        .zip(held)
+        .filter(|(_, held)| !**held)
+        .map(|(file, _)| {
+            // A smaller file in the stage is resumed; a larger one is
+            // dropped and fetched whole.
+            let have = std::fs::metadata(stage.join(&file.name)).map_or(0, |m| m.len());
+            if have > file.size {
+                file.size
+            } else {
+                file.size - have
+            }
+        })
+        .sum();
+    let helper = install
+        .running()
+        .ok()
+        .and_then(|running| std::fs::metadata(running.binary).ok())
+        .map_or(0, |m| m.len());
+    let need = fetch
+        .saturating_add(helper)
+        .saturating_add(install.min_free_kb.saturating_mul(1024));
+    let free = free_bytes(stage).unwrap_or(u64::MAX);
+    if free < need {
+        return Err(Refusal::new(
+            Reason::NoSpace,
+            format!(
+                "{} has {} KB free; the stage needs {} KB: {} KB still to fetch, {} KB for the helper's copy of the agent, {} KB kept free",
+                stage.display(),
+                free / 1024,
+                kb(need),
+                kb(fetch),
+                kb(helper),
+                install.min_free_kb
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a refusal drops the stage of the version asked for on `ramboot`,
+/// where the stage is in RAM: no room, or something this code did not
+/// foresee, which the same request would meet again. Its downloads and the
+/// helper's copy would otherwise stay pinned in RAM until the next request
+/// or a reboot. A cut download keeps its stage, to resume; so does a check
+/// that refused some files, whose others matched; a refusal of the manifest
+/// leaves the stage as it was.
+fn drops_the_stage(reason: Reason) -> bool {
+    matches!(reason, Reason::NoSpace | Reason::Internal)
+}
+
 /// The check, over every staged file before the stage answers: a file
 /// whose SHA-256 is not the manifest's is dropped, so the next request
 /// downloads it afresh, and the refusal names every one of them.
@@ -700,6 +764,18 @@ pub async fn run(ctx: Context, req: Request, handle: Arc<Handle>) {
         }
         Err(refusal) => {
             warn!("upgrade: not applied: {refusal}");
+            let ramboot = ctx
+                .install
+                .as_ref()
+                .is_some_and(|i| i.layout == Layout::Ramboot);
+            if ramboot && drops_the_stage(refusal.reason) {
+                let dir = stage_dir(&ctx, &req.version);
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => info!("upgrade: removed the stage {}", dir.display()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => warn!("upgrade: could not remove {}: {e}", dir.display()),
+                }
+            }
             handle.set(state.not_applied(refusal.reason, refusal.detail));
         }
     }
@@ -791,9 +867,16 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
     std::fs::create_dir_all(&stage)
         .map_err(|e| Refusal::new(Reason::Internal, format!("mkdir {}: {e}", stage.display())))?;
     let dir_url = manifest_target.with_path(&manifest_target.dir());
+    let held: Vec<bool> = files
+        .iter()
+        .map(|file| boot_cache_holds(install, file))
+        .collect();
+    if install.layout == Layout::Ramboot {
+        ramboot_room(install, files, &held, &stage)?;
+    }
     let mut staged: Vec<(ArtifactFile, PathBuf)> = Vec::new();
-    for file in files {
-        if boot_cache_holds(install, file) {
+    for (file, held) in files.iter().zip(held) {
+        if held {
             // A role this release did not change: the boot cache already
             // holds the very file, by its hash. Nothing to fetch or move.
             info!(file = %file.name, "upgrade: the boot cache holds it already");
@@ -941,9 +1024,16 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
     set_mode(&helper, 0o755).map_err(|e| Refusal::new(Reason::Internal, e))?;
     // The old helper's log starts afresh for this attempt.
     let _ = std::fs::remove_file(&plan.log_path);
-    if install.layout == Layout::Ramboot {
-        into_boot_cache(install, &staged)?;
-    }
+    // On `ramboot`, the staged files go onto their boot cache names after
+    // the wait for recovery runs, just before `applying`: through the wait
+    // the cache still holds the set `ramboot.conf` names.
+    let into_cache = || {
+        if install.layout == Layout::Ramboot {
+            into_boot_cache(install, &staged)
+        } else {
+            Ok(())
+        }
+    };
     let applying = || {
         UpgradeState::staging(
             req.request_id.clone(),
@@ -952,7 +1042,7 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
         )
         .with_phase(Phase::Applying)
     };
-    hand_off(ctx, handle, applying, || {
+    hand_off(ctx, handle, into_cache, applying, || {
         spawn_helper(
             &helper,
             &upgrade_helper_args(&stage),
@@ -968,17 +1058,20 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
 }
 
 /// The hand-off (step 6 of `docs/upgrade.md`): wait for the Infra recovery
-/// runs in progress, then write the state `applying` builds, stamped then,
-/// and start the helper with `spawn`. The helper restarts the agent: a
-/// recovery run in progress, maybe a power cycle between off and on, ends
-/// first.
+/// runs in progress, then `prepare` (on `ramboot`, the renames onto the boot
+/// cache), then write the state `applying` builds, stamped then, and start
+/// the helper with `spawn`. The helper restarts the agent: a recovery run in
+/// progress, maybe a power cycle between off and on, ends first. A `prepare`
+/// that fails ends the request with its refusal, still `staging`.
 async fn hand_off(
     ctx: &Context,
     handle: &Handle,
+    prepare: impl FnOnce() -> Result<(), Refusal>,
     applying: impl FnOnce() -> UpgradeState,
     spawn: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), Refusal> {
     wait_for_recovery_runs(ctx).await;
+    prepare()?;
     handle.set(applying());
     spawn().map_err(|e| Refusal::new(Reason::Internal, e))
 }
@@ -1467,10 +1560,16 @@ mod tests {
         let bound = crate::infra::monitor::RECOVERY_LIMIT + std::time::Duration::from_secs(1);
         tokio::time::timeout(
             bound,
-            hand_off(ctx, handle, applying, || {
-                started.set(Some((at.elapsed(), handle.current().phase)));
-                Ok(())
-            }),
+            hand_off(
+                ctx,
+                handle,
+                || Ok(()),
+                applying,
+                || {
+                    started.set(Some((at.elapsed(), handle.current().phase)));
+                    Ok(())
+                },
+            ),
         )
         .await
         .expect("bounded by a run's limit")
@@ -1828,16 +1927,21 @@ mod tests {
             std::fs::read(&self.install.files[role]).unwrap()
         }
 
-        /// One request, as the route takes it: the state `staging`, then
-        /// the staging; the state it ends in.
-        async fn ask(&self) -> UpgradeState {
-            let req = Request {
+        /// The request for `TO`, as the fleet sends it.
+        fn request(&self) -> Request {
+            Request {
                 version: TO.into(),
                 request_id: Some("r-1".into()),
                 manifest_url: Some(format!("http://{}/r/{TO}/release.json", self.addr)),
                 mirror_base: Some(format!("http://mirror.example/{TO}/")),
                 ..Request::default()
-            };
+            }
+        }
+
+        /// One request, as the route takes it: the state `staging`, then
+        /// the staging; the state it ends in.
+        async fn ask(&self) -> UpgradeState {
+            let req = self.request();
             self.handle
                 .set(UpgradeState::staging(req.request_id.clone(), FROM, TO));
             run(self.ctx(), req, self.handle.clone()).await;
@@ -2008,6 +2112,122 @@ mod tests {
         drop(relay);
         for (role, bytes) in &new {
             assert_eq!(&unit.cached(role), bytes, "{role}");
+        }
+    }
+
+    /// The staged files are renamed onto the boot cache only once the Infra
+    /// recovery runs in progress have ended, just before `applying` is
+    /// written and the helper starts (ADR-016 decision 10). Through that
+    /// wait, up to a run's 300 s, the state says `staging` and the cache
+    /// still holds the set `ramboot.conf` names: an agent respawned
+    /// meanwhile starts from its cache, with nothing to fetch again.
+    #[tokio::test]
+    async fn the_cache_takes_the_staged_files_only_once_the_recovery_runs_end() {
+        let new = release();
+        let running: Vec<(&str, Vec<u8>)> = ROLES
+            .iter()
+            .map(|(role, _, _)| (*role, payload(role, FROM, 1800)))
+            .collect();
+        let unit = RambootUnit::new("recovery", &running, &new).await;
+        let runs = crate::infra::Runs::default();
+        let in_progress = runs.start("pdu").unwrap();
+        let mut ctx = unit.ctx();
+        ctx.recovery_runs = Some(runs);
+        let req = unit.request();
+        unit.handle
+            .set(UpgradeState::staging(req.request_id.clone(), FROM, TO));
+        let staging = tokio::spawn(run(ctx, req, unit.handle.clone()));
+
+        // The stage is made and the helper copied: the agent waits. Each
+        // download is synced to disk, which on a busy disk takes seconds.
+        let helper = unit.stage().join("helper");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(2);
+        while !helper.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no helper copy: {:?}",
+                unit.handle.current()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(unit.handle.current().phase, Phase::Staging);
+        for (role, bytes) in &running {
+            assert!(unit.cached(role) == *bytes, "{role}: moved during the wait");
+        }
+
+        drop(in_progress);
+        staging.await.unwrap();
+        assert_eq!(unit.handle.current().phase, Phase::Applying);
+        for (role, bytes) in &new {
+            assert!(
+                unit.cached(role) == *bytes,
+                "{role}: not moved after the wait"
+            );
+        }
+    }
+
+    /// On `ramboot` the stage sits in RAM beside the cache until the
+    /// renames, and the helper's copy of the agent is made at that peak:
+    /// the room for all of it is asked for once, before the first byte, and
+    /// the refusal names each part. A refusal for room drops the stage, a
+    /// partial download of an earlier request included, so nothing is left
+    /// pinned in RAM until the next request.
+    #[tokio::test]
+    async fn a_ramboot_stage_asks_for_its_whole_peak_before_the_first_byte() {
+        let new = release();
+        let running = vec![
+            ("server", payload("server", FROM, 1500)),
+            ("plugin", payload("plugin", FROM, 3500)),
+            ("libc", payload("libc", FROM, 2000)),
+            ("libgcc", of(&new, "libgcc").to_vec()),
+        ];
+        let mut unit = RambootUnit::new("room", &running, &new).await;
+        let stage = unit.stage();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("sctl-server.gz"), &of(&new, "server")[..1000]).unwrap();
+        // More room kept free than any filesystem has.
+        let keep_kb: u64 = 1 << 40;
+        unit.install.min_free_kb = keep_kb;
+
+        let ended = unit.ask().await;
+        assert_eq!(ended.outcome, Some(Outcome::NotApplied), "{ended:?}");
+        assert_eq!(ended.reason, Some(Reason::NoSpace));
+        let detail = ended.detail.unwrap();
+        // Still to fetch: the server's 3000 bytes past its partial, the
+        // plugin's 3000 and the libc's 2000; the libgcc the cache holds is
+        // not fetched. The helper: the running binary's 18 bytes.
+        let fetch = 3000 + 3000 + 2000;
+        let helper = "the running binary".len() as u64;
+        let kb = |bytes: u64| bytes.div_ceil(1024);
+        let need = kb(fetch + helper + keep_kb * 1024);
+        assert!(
+            detail.contains(&format!("needs {need} KB"))
+                && detail.contains(&format!("{} KB still to fetch", kb(fetch)))
+                && detail.contains(&format!(
+                    "{} KB for the helper's copy of the agent",
+                    kb(helper)
+                ))
+                && detail.contains(&format!("{keep_kb} KB kept free")),
+            "{detail}"
+        );
+        let relay = unit.relay.lock().unwrap();
+        assert!(
+            relay
+                .asked
+                .iter()
+                .all(|(path, _)| path.ends_with("/release.json")
+                    || path.ends_with("/release.json.sig")),
+            "nothing fetched: {:?}",
+            relay.asked
+        );
+        drop(relay);
+        assert!(
+            !stage.exists(),
+            "the stage is dropped, its partial file too"
+        );
+        for (role, bytes) in &running {
+            assert!(unit.cached(role) == *bytes, "{role}: moved");
         }
     }
 

@@ -30,8 +30,13 @@ impl std::os::unix::io::AsRawFd for Watched {
 /// - `applying` with the lock held: the helper is at it; the caller watches.
 ///   The lock is looked for where the helper takes it, the stage the
 ///   upgrade route names ([`super::stage::helper_holds_lock`]): on
-///   `ramboot`, in the boot cache's `stage/<version>/`.
-/// - `staging`: the agent restarted mid-stage; nothing moved.
+///   `ramboot`, in the boot cache's `stage/<version>/`, and for an upgrade
+///   from a version below 0.6.15 in the cache itself.
+/// - `staging`: the agent restarted mid-stage; nothing the unit runs from
+///   moved. On `ramboot` the renames onto the boot cache are the last step
+///   before `applying`, after the wait for recovery runs: an agent cut
+///   among them leaves a cache whose files `ramboot.conf` does not name,
+///   which the boot fetcher discards and fetches again.
 ///
 /// Returns whether the helper is still working.
 pub fn reconcile(
