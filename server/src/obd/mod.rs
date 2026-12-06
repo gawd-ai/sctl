@@ -11,6 +11,7 @@
 //! failed (the object says why), 2 usage, 3 refused (the adapter is held
 //! by another run or another program). Nothing listens.
 
+pub mod bridge;
 pub mod elm;
 #[cfg(test)]
 mod fake;
@@ -51,6 +52,7 @@ Usage:
   sctl obd probe [OPTIONS]
   sctl obd read <NAME|PID>... [OPTIONS]
   sctl obd dtc [OPTIONS]
+  sctl obd bridge --connect <HOST:PORT> [--idle-secs N] [OPTIONS]
 
   probe   The adapter's identity, the voltage it reads, the protocol the
           car answers on, the VIN and the mode 01 PIDs the car offers
@@ -59,6 +61,10 @@ Usage:
           speed, intake_temp, maf, throttle, run_time, distance_mil, fuel,
           distance_cleared, baro, voltage, ambient, fuel_rate, odometer
   dtc     Stored, pending and permanent trouble codes
+  bridge  A transparent bench bridge: dial HOST:PORT and pass bytes both ways
+          between it and the adapter (default 115200 baud) until the peer
+          closes or nothing passes for --idle-secs (default 1800). NOT read
+          only: whatever the far side sends reaches the car
 
 Options:
       --device <BBB/DDD>   The adapter's usbfs bus and device number (default:
@@ -90,6 +96,10 @@ pub enum Verb {
     Probe,
     Read(Vec<u8>),
     Dtc,
+    /// The transparent bench bridge to `connect` (host:port), NOT read only.
+    Bridge {
+        connect: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,6 +108,8 @@ pub struct Options {
     pub baud: Option<u32>,
     pub timeout_ms: Option<u64>,
     pub config: Option<String>,
+    pub connect: Option<String>,
+    pub idle_secs: Option<u64>,
 }
 
 fn value_of(
@@ -152,6 +164,15 @@ pub fn parse(args: &[String]) -> Result<(Verb, Options), String> {
                 options.timeout_ms = Some(ms);
             }
             "--config" => options.config = Some(value_of(&mut iter, arg, flag)?),
+            "--connect" => options.connect = Some(value_of(&mut iter, arg, flag)?),
+            "--idle-secs" => {
+                let v = value_of(&mut iter, arg, flag)?;
+                let secs: u64 = v.parse().map_err(|_| "--idle-secs takes a number")?;
+                if !(10..=86_400).contains(&secs) {
+                    return Err("--idle-secs takes 10 to 86400".into());
+                }
+                options.idle_secs = Some(secs);
+            }
             _ if arg.starts_with('-') => {
                 return Err(format!("unknown option {flag}"));
             }
@@ -162,6 +183,13 @@ pub fn parse(args: &[String]) -> Result<(Verb, Options), String> {
         Some("probe" | "dtc") if !names.is_empty() => {
             return Err(format!("{} takes no arguments", verb.unwrap_or_default()));
         }
+        Some("bridge") if !names.is_empty() => return Err("bridge takes no arguments".into()),
+        Some("bridge") => Verb::Bridge {
+            connect: options
+                .connect
+                .clone()
+                .ok_or("bridge needs --connect <host:port>")?,
+        },
         Some("probe") => Verb::Probe,
         Some("dtc") => Verb::Dtc,
         Some("read") => {
@@ -188,7 +216,7 @@ pub fn parse(args: &[String]) -> Result<(Verb, Options), String> {
             }
             Verb::Read(pids)
         }
-        _ => return Err("sctl obd needs probe, read or dtc".into()),
+        _ => return Err("sctl obd needs probe, read, dtc or bridge".into()),
     };
     Ok((verb, options))
 }
@@ -433,6 +461,12 @@ fn run(verb: &Verb, options: &Options) -> (Value, i32) {
     let mut timing = Timing::default();
     if let Some(ms) = options.timeout_ms {
         timing.request = Duration::from_millis(ms);
+    }
+    if let Verb::Bridge { connect } = verb {
+        let idle = options
+            .idle_secs
+            .map_or(bridge::DEFAULT_IDLE, Duration::from_secs);
+        return bridge::run(usb, chip, options.baud, connect, idle, out);
     }
     session(usb, chip, verb, options.baud, timing, out)
 }
@@ -706,6 +740,8 @@ pub fn session<T: Transport>(
                 out.insert(which.name().into(), codes(&mut elm, which, can));
             }
         }
+        // `run` hands a bridge to `bridge::run` before a session starts.
+        Verb::Bridge { .. } => return failed(out, "usage", "bridge runs without a session"),
     }
     out.insert("ok".into(), json!(true));
     (Value::Object(out), 0)
@@ -928,6 +964,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_bridge() {
+        let (verb, options) = parse(&args(&[
+            "bridge",
+            "--connect",
+            "relay.example:35001",
+            "--idle-secs",
+            "60",
+        ]))
+        .unwrap();
+        assert_eq!(
+            verb,
+            Verb::Bridge {
+                connect: "relay.example:35001".into()
+            }
+        );
+        assert_eq!(options.idle_secs, Some(60));
+        assert!(parse(&args(&["bridge"])).is_err());
+        assert!(parse(&args(&["bridge", "--connect", "h:1", "extra"])).is_err());
+        assert!(parse(&args(&["bridge", "--connect", "h:1", "--idle-secs", "5"])).is_err());
+    }
+
+    #[test]
     fn parse_verbs_and_options() {
         assert_eq!(
             parse(&args(&["probe"])),
@@ -957,6 +1015,7 @@ mod tests {
                 baud: Some(115_200),
                 timeout_ms: Some(8000),
                 config: Some("/x.toml".into()),
+                ..Options::default()
             }
         );
     }
