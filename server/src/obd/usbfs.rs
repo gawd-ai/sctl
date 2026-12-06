@@ -163,6 +163,9 @@ pub struct Found {
     pub bcd_device: Option<u16>,
     pub manufacturer: Option<String>,
     pub product_name: Option<String>,
+    /// The chip's serial string (its iSerial), as sysfs `serial` gives it:
+    /// what `[obd] adapter = "serial:..."` and the pin name it by.
+    pub serial: Option<String>,
     /// The bulk IN endpoint's packet size on interface 0.
     pub max_packet: Option<usize>,
     /// The tty a kernel driver made for interface 0, if one did.
@@ -185,6 +188,14 @@ fn read_trim(path: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// The string sysfs gives, without the newline it ends with, and nothing
+/// else trimmed: a serial string is compared whole.
+fn read_string(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn read_hex(path: &Path) -> Option<u16> {
@@ -219,6 +230,7 @@ pub fn scan(root: &Path) -> Vec<Found> {
                 bcd_device: read_hex(&dir.join("bcdDevice")),
                 manufacturer: read_trim(&dir.join("manufacturer")),
                 product_name: read_trim(&dir.join("product")),
+                serial: read_string(&dir.join("serial")),
                 max_packet: read_hex(&interface.join("ep_81").join("wMaxPacketSize"))
                     .map(usize::from),
                 tty: tty_of(&interface),
@@ -676,6 +688,7 @@ mod tests {
         let s = Scratch::new("scan");
         device(&s, "1-1.2", ("0403", "6015"), 1, 4);
         s.write("1-1.2/product", "FT230X Basic UART\n");
+        s.write("1-1.2/serial", "FAKE 0001\n");
         s.write("1-1.2/bcdDevice", "1000\n");
         s.write("1-1.2/1-1.2:1.0/ep_81/wMaxPacketSize", "0040\n");
         std::fs::create_dir_all(s.0.join("1-1.2/1-1.2:1.0/ttyUSB0")).unwrap();
@@ -695,7 +708,10 @@ mod tests {
         assert_eq!(adapter.bcd_device, Some(0x1000));
         assert_eq!(adapter.product_name.as_deref(), Some("FT230X Basic UART"));
         assert_eq!(adapter.tty.as_deref(), Some("ttyUSB0"));
+        // The serial string whole, its space kept, its newline dropped.
+        assert_eq!(adapter.serial.as_deref(), Some("FAKE 0001"));
         assert_eq!(found[1].tty, None);
+        assert_eq!(found[1].serial, None);
         assert!(scan(&s.0.join("absent")).is_empty());
     }
 

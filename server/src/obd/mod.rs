@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use config::AdapterKey;
 use elm::{Elm, ElmError, Timing};
 use ftdi::{Chip, Ftdi, Transport};
 use guard::{At, Codes, Command};
@@ -267,8 +268,9 @@ fn refused(mut out: Map<String, Value>, why: &str, detail: impl Into<Value>) -> 
     (Value::Object(out), EXIT_REFUSED)
 }
 
-/// The agent's state directory: its config's, else the defaults'.
-fn state_dir(config: Option<&str>) -> Result<PathBuf, String> {
+/// The agent's config, for its state directory and its `[obd]` section,
+/// else the defaults.
+fn agent_config(config: Option<&str>) -> Result<crate::config::Config, String> {
     let path = crate::net_tools::guard::config_path(
         config,
         std::env::var_os(crate::net_tools::AGENT_CONFIG_ENV),
@@ -292,7 +294,7 @@ fn state_dir(config: Option<&str>) -> Result<PathBuf, String> {
         None => crate::config::Config::from_toml("")
             .ok_or_else(|| "the default config does not parse".to_string())?,
     };
-    Ok(PathBuf::from(config.server.state_dir()))
+    Ok(config)
 }
 
 /// Why the lock was not taken.
@@ -323,19 +325,27 @@ pub fn lock(dir: &Path) -> Result<nix::fcntl::Flock<File>, LockError> {
     )
 }
 
-/// Pick the adapter among what sysfs lists: the one at `--device`, else the
-/// one supported adapter.
+/// Pick the adapter among what sysfs lists (ADR-016 decision 2): the one at
+/// `--device`, else the one `[obd] adapter` names (by its serial string or
+/// its port path), else the one supported adapter. Two or more are
+/// `several_adapters`, and nothing is claimed.
 fn pick(
     found: &[usbfs::Found],
     device: Option<(u16, u16)>,
+    key: Option<&AdapterKey>,
     out: &mut Map<String, Value>,
 ) -> Result<(usbfs::Found, Chip), (&'static str, String)> {
-    let candidates: Vec<&usbfs::Found> = match device {
-        Some((bus, dev)) => found
+    let candidates: Vec<&usbfs::Found> = match (device, key) {
+        (Some((bus, dev)), _) => found
             .iter()
             .filter(|f| f.bus == bus && f.dev == dev)
             .collect(),
-        None => found
+        (None, Some(AdapterKey::Serial(serial))) => found
+            .iter()
+            .filter(|f| f.serial.as_deref() == Some(serial.as_str()))
+            .collect(),
+        (None, Some(AdapterKey::Port(port))) => found.iter().filter(|f| f.name == *port).collect(),
+        (None, None) => found
             .iter()
             .filter(|f| usbfs::classify(f.vendor, f.product) != usbfs::Kind::Other)
             .collect(),
@@ -367,9 +377,15 @@ fn pick(
             }
             Err((
                 "no_adapter",
-                match device {
-                    Some((bus, dev)) => format!("no USB device at {bus:03}/{dev:03}"),
-                    None => "no supported adapter on USB".to_string(),
+                match (device, key) {
+                    (Some((bus, dev)), _) => format!("no USB device at {bus:03}/{dev:03}"),
+                    (None, Some(AdapterKey::Serial(_))) => {
+                        "no USB device has the serial string [obd] adapter names".to_string()
+                    }
+                    (None, Some(AdapterKey::Port(_))) => {
+                        "no USB device at the port [obd] adapter names".to_string()
+                    }
+                    (None, None) => "no supported adapter on USB".to_string(),
                 },
             ))
         }
@@ -378,7 +394,7 @@ fn pick(
             out.insert("adapters".into(), json!(nodes));
             Err((
                 "several_adapters",
-                "more than one adapter: name one with --device".to_string(),
+                "more than one adapter: name one with --device or [obd] adapter".to_string(),
             ))
         }
     }
@@ -387,11 +403,26 @@ fn pick(
 fn adapter_json(f: &usbfs::Found, chip: Option<Chip>) -> Value {
     json!({
         "device": f.node(),
+        "port": f.name,
         "ids": f.ids(),
         "chip": chip.map(|c| c.name),
         "manufacturer": f.manufacturer,
         "product": f.product_name,
+        "serial": f.serial,
     })
+}
+
+/// A run refused by the agent's `[obd]` section: its reason and field,
+/// never a value of it (ADR-016 decision 2).
+fn section_off(mut out: Map<String, Value>, off: config::Off) -> (Value, i32) {
+    if let Some(field) = off.field() {
+        out.insert("field".into(), json!(field));
+    }
+    failed(
+        out,
+        off.reason(),
+        "the agent's [obd] section holds what the reader does not read",
+    )
 }
 
 /// The bulk IN packet size when sysfs does not say: the high-speed chips
@@ -406,9 +437,19 @@ fn default_max_packet(f: &usbfs::Found) -> usize {
 
 fn run(verb: &Verb, options: &Options) -> (Value, i32) {
     let mut out = Map::new();
-    let dir = match state_dir(options.config.as_deref()) {
-        Ok(dir) => dir,
+    let agent = match agent_config(options.config.as_deref()) {
+        Ok(agent) => agent,
         Err(e) => return failed(out, "config_unreadable", e),
+    };
+    let dir = PathBuf::from(agent.server.state_dir());
+    let section = agent.obd.as_ref();
+    // The configured adapter, unless --device names one.
+    let key = match (options.device, section) {
+        (Some(_), _) | (None, None) => None,
+        (None, Some(section)) => match config::adapter(section) {
+            Ok(key) => key,
+            Err(off) => return section_off(out, off),
+        },
     };
     let _lock = match lock(&dir) {
         Ok(lock) => lock,
@@ -424,7 +465,7 @@ fn run(verb: &Verb, options: &Options) -> (Value, i32) {
         }
     };
     let found = usbfs::scan(Path::new(SYSFS_USB));
-    let (adapter, chip) = match pick(&found, options.device, &mut out) {
+    let (adapter, chip) = match pick(&found, options.device, key.as_ref(), &mut out) {
         Ok(pair) => pair,
         Err((code, detail)) => return failed(out, code, detail),
     };
@@ -1161,6 +1202,7 @@ mod tests {
             bcd_device: None,
             manufacturer: None,
             product_name: None,
+            serial: None,
             max_packet: None,
             tty: None,
         }
@@ -1173,31 +1215,131 @@ mod tests {
         let ch340 = found(1, 5, 0x1a86, 0x7523);
         let mut out = Map::new();
 
-        let (f, chip) = pick(&[modem.clone(), ftx.clone()], None, &mut out).unwrap();
+        let (f, chip) = pick(&[modem.clone(), ftx.clone()], None, None, &mut out).unwrap();
         assert_eq!((f.dev, chip.name), (4, "FT-X"));
         // An unsupported chip beside a supported one does not matter.
-        assert!(pick(&[ftx.clone(), ch340.clone()], None, &mut out).is_ok());
+        assert!(pick(&[ftx.clone(), ch340.clone()], None, None, &mut out).is_ok());
 
-        let e = pick(std::slice::from_ref(&modem), None, &mut out).unwrap_err();
+        let e = pick(std::slice::from_ref(&modem), None, None, &mut out).unwrap_err();
         assert_eq!(e.0, "no_adapter");
-        let e = pick(&[modem.clone(), ch340.clone()], None, &mut out).unwrap_err();
+        let e = pick(&[modem.clone(), ch340.clone()], None, None, &mut out).unwrap_err();
         assert_eq!(e.0, "unsupported_chip");
         assert!(e.1.contains("1a86:7523"));
-        let e = pick(&[ftx.clone(), found(2, 2, 0x0403, 0x6001)], None, &mut out).unwrap_err();
+        let e = pick(
+            &[ftx.clone(), found(2, 2, 0x0403, 0x6001)],
+            None,
+            None,
+            &mut out,
+        )
+        .unwrap_err();
         assert_eq!(e.0, "several_adapters");
         // --device names one among several, and only that one.
         let both = [ftx.clone(), found(2, 2, 0x0403, 0x6001)];
         assert_eq!(
-            pick(&both, Some((2, 2)), &mut out).unwrap().1.name,
+            pick(&both, Some((2, 2)), None, &mut out).unwrap().1.name,
             "FT232R"
         );
         assert_eq!(
-            pick(&both, Some((9, 9)), &mut out).unwrap_err().0,
+            pick(&both, Some((9, 9)), None, &mut out).unwrap_err().0,
             "no_adapter"
         );
         assert_eq!(
-            pick(&[modem], Some((1, 3)), &mut out).unwrap_err().0,
+            pick(&[modem], Some((1, 3)), None, &mut out).unwrap_err().0,
             "unsupported_chip"
         );
+    }
+
+    /// `[obd] adapter` (ADR-016 decision 2): by the chip's serial string or
+    /// by its port path, one adapter among two; `--device` wins over it.
+    #[test]
+    fn the_configured_adapter_is_picked_among_two() {
+        let mut first = found(1, 4, 0x0403, 0x6015);
+        first.name = "1-1.2".into();
+        first.serial = Some("FAKE0001".into());
+        let mut second = found(1, 5, 0x0403, 0x6015);
+        second.name = "1-1.3".into();
+        second.serial = Some("FAKE0002".into());
+        let modem = found(1, 3, 0x2c7c, 0x0125);
+        let all = [modem.clone(), first, second];
+        let mut out = Map::new();
+
+        let by = |key: &str| AdapterKey::Serial(key.into());
+        assert_eq!(
+            pick(&all, None, Some(&by("FAKE0002")), &mut out)
+                .unwrap()
+                .0
+                .dev,
+            5
+        );
+        let port = AdapterKey::Port("1-1.2".into());
+        assert_eq!(pick(&all, None, Some(&port), &mut out).unwrap().0.dev, 4);
+        assert_eq!(
+            pick(&all, Some((1, 5)), Some(&port), &mut out)
+                .unwrap()
+                .0
+                .dev,
+            5
+        );
+        // A serial string is compared whole.
+        for absent in ["FAKE000", "fake0001", "FAKE0001 "] {
+            let e = pick(&all, None, Some(&by(absent)), &mut out).unwrap_err();
+            assert_eq!(e.0, "no_adapter", "{absent}");
+            assert!(!e.1.contains(absent), "{}", e.1);
+        }
+        let e = pick(
+            &all,
+            None,
+            Some(&AdapterKey::Port("1-1.9".into())),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(e.0, "no_adapter");
+        // The configured device is not a supported chip.
+        let mut modem_port = modem;
+        modem_port.name = "1-1.1".into();
+        let e = pick(
+            &[modem_port],
+            None,
+            Some(&AdapterKey::Port("1-1.1".into())),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(e.0, "unsupported_chip");
+        // Two adapters and no key: several_adapters, both named.
+        let mut out = Map::new();
+        let e = pick(&all, None, None, &mut out).unwrap_err();
+        assert_eq!(e.0, "several_adapters");
+        assert_eq!(out["adapters"], json!(["001/004", "001/005"]));
+    }
+
+    /// A configured adapter the section cannot name is a refusal before
+    /// the lock, the scan or a claim: its reason and field, never its
+    /// value.
+    #[test]
+    fn a_section_s_bad_adapter_refuses_the_run_before_anything() {
+        let dir = std::env::temp_dir().join(format!("sctl-obd-section-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("sctl.toml");
+        let state = dir.join("state");
+        std::fs::write(
+            &config,
+            format!(
+                "[server]\nstate_dir = \"{}\"\n[obd]\nlink = \"j1962\"\nadapter = \"usb:001/004\"\n",
+                state.display()
+            ),
+        )
+        .unwrap();
+        let options = Options {
+            config: Some(config.display().to_string()),
+            ..Options::default()
+        };
+        let (v, code) = run(&Verb::Dtc, &options);
+        assert_eq!(code, EXIT_FAILED, "{v}");
+        assert_eq!(v["error"], json!("config_invalid"));
+        assert_eq!(v["field"], json!("adapter"));
+        assert!(!v.to_string().contains("usb:001"), "{v}");
+        assert!(!state.join(LOCK_FILE).exists(), "the lock was taken");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
