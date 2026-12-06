@@ -420,14 +420,15 @@ mod tests {
         );
     }
 
-    // A made-up VIN with a valid shape, never a real vehicle's.
-    const VIN: &[u8; 17] = b"1FTEST0VEH0000001";
+    // A made-up VIN with a valid shape, never a real vehicle's: its first
+    // character, 0, begins no maker's identifier (ADR-016 decision 8).
+    const VIN: &[u8; 17] = b"0FTEST0VEH0000001";
 
     #[test]
     fn vin_on_can_from_one_joined_message() {
         let mut m = vec![0x49, 0x02, 0x01];
         m.extend_from_slice(VIN);
-        assert_eq!(vin(&[m]).unwrap(), "1FTEST0VEH0000001");
+        assert_eq!(vin(&[m]).unwrap(), "0FTEST0VEH0000001");
     }
 
     #[test]
@@ -444,7 +445,7 @@ mod tests {
             })
             .collect();
         messages.reverse();
-        assert_eq!(vin(&messages).unwrap(), "1FTEST0VEH0000001");
+        assert_eq!(vin(&messages).unwrap(), "0FTEST0VEH0000001");
     }
 
     #[test]
@@ -455,7 +456,7 @@ mod tests {
         short.extend_from_slice(&VIN[..16]);
         assert_eq!(vin(&[short]), Err(VinError::Invalid { length: 16 }));
         let mut bad = vec![0x49, 0x02, 0x01];
-        bad.extend_from_slice(b"1FTEST0VEH000000O");
+        bad.extend_from_slice(b"0FTEST0VEH000000O");
         assert_eq!(vin(&[bad]), Err(VinError::Invalid { length: 17 }));
     }
 

@@ -7,7 +7,71 @@ use std::time::{Duration, Instant};
 use super::ftdi::{Ftdi, Transport};
 use super::guard::{At, Command};
 
-/// What did not come back as a value.
+/// The interface's other error words, a closed set (ADR-016 decision 8):
+/// each is a code, and none is kept as the adapter's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterWord {
+    /// `BUS BUSY`.
+    BusBusy,
+    /// `DATA ERROR`.
+    DataError,
+    /// `FB ERROR`.
+    FbError,
+    /// `LV RESET`.
+    LvReset,
+    /// `RX ERROR`.
+    RxError,
+    /// `ACT ALERT`.
+    ActAlert,
+    /// `ERR` and two digits, the interface's internal errors.
+    ErrNn,
+}
+
+impl AdapterWord {
+    pub fn code(self) -> &'static str {
+        match self {
+            AdapterWord::BusBusy => "bus_busy",
+            AdapterWord::DataError => "data_error",
+            AdapterWord::FbError => "fb_error",
+            AdapterWord::LvReset => "lv_reset",
+            AdapterWord::RxError => "rx_error",
+            AdapterWord::ActAlert => "act_alert",
+            AdapterWord::ErrNn => "err_nn",
+        }
+    }
+}
+
+/// What failed in an answer that is neither a value nor an error word: a
+/// code, never the answer's bytes, which can hold a VIN (ADR-016
+/// decision 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Garbled {
+    /// A line that is neither hex, a frame of a longer answer nor its
+    /// length.
+    UnparsedLine,
+    /// A longer answer's frame that is missing or out of its place.
+    MissingFrame,
+    /// Fewer bytes than the answer's length, or the value, needs.
+    BadLength,
+    /// An answer that parses, to something other than what was asked.
+    OtherAnswer,
+    /// Nothing before the prompt.
+    Empty,
+}
+
+impl Garbled {
+    pub fn code(self) -> &'static str {
+        match self {
+            Garbled::UnparsedLine => "unparsed_line",
+            Garbled::MissingFrame => "missing_frame",
+            Garbled::BadLength => "bad_length",
+            Garbled::OtherAnswer => "other_answer",
+            Garbled::Empty => "empty",
+        }
+    }
+}
+
+/// What did not come back as a value. No variant holds the adapter's text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ElmError {
     /// `NO DATA`: the car did not answer this request.
@@ -20,17 +84,21 @@ pub enum ElmError {
     BusInit,
     /// `CAN ERROR`.
     CanError,
+    /// `BUS ERROR`.
+    BusError,
+    /// `BUFFER FULL`.
+    BufferFull,
     /// `?`: the interface did not take the command.
     Unknown,
     /// `STOPPED`: the request was interrupted.
     Stopped,
-    /// Another error word of the interface (`BUS BUSY`, `DATA ERROR`, ...).
-    Adapter(String),
-    /// No `>` before the deadline; what came, if anything.
-    NoPrompt(String),
+    /// Another error word of the interface.
+    Adapter(AdapterWord),
+    /// No `>` before the deadline.
+    NoPrompt,
     /// An answer that is neither a value nor a known error.
-    Garbled(String),
-    /// The USB transfer failed.
+    Garbled(Garbled),
+    /// The USB transfer failed: the system's error, never the adapter's.
     Transport(String),
 }
 
@@ -42,23 +110,23 @@ impl ElmError {
             ElmError::UnableToConnect => "unable_to_connect",
             ElmError::BusInit => "bus_init_error",
             ElmError::CanError => "can_error",
+            ElmError::BusError => "bus_error",
+            ElmError::BufferFull => "buffer_full",
             ElmError::Unknown => "unknown_command",
             ElmError::Stopped => "stopped",
             ElmError::Adapter(_) => "adapter_error",
-            ElmError::NoPrompt(_) => "no_prompt",
+            ElmError::NoPrompt => "no_prompt",
             ElmError::Garbled(_) => "garbled",
             ElmError::Transport(_) => "transport",
         }
     }
 
-    /// What the interface said, for the JSON, when there is more than the
-    /// code.
-    pub fn detail(&self) -> Option<&str> {
+    /// The closed code under `code` (the error word, or what failed in a
+    /// garbled answer), for the JSON.
+    pub fn detail(&self) -> Option<&'static str> {
         match self {
-            ElmError::Adapter(s)
-            | ElmError::NoPrompt(s)
-            | ElmError::Garbled(s)
-            | ElmError::Transport(s) => Some(s),
+            ElmError::Adapter(word) => Some(word.code()),
+            ElmError::Garbled(what) => Some(what.code()),
             _ => None,
         }
     }
@@ -142,13 +210,19 @@ pub fn error_of(line: &str) -> Option<ElmError> {
         "SEARCHING..." => ElmError::Searching,
         "UNABLE TO CONNECT" => ElmError::UnableToConnect,
         "CAN ERROR" => ElmError::CanError,
+        "BUS ERROR" => ElmError::BusError,
+        "BUFFER FULL" => ElmError::BufferFull,
         "?" => ElmError::Unknown,
         "STOPPED" => ElmError::Stopped,
         _ if l.starts_with("BUS INIT") && l.contains("ERROR") => ElmError::BusInit,
-        "BUS BUSY" | "BUS ERROR" | "DATA ERROR" | "BUFFER FULL" | "FB ERROR" | "LV RESET"
-        | "RX ERROR" | "ACT ALERT" => ElmError::Adapter(l.to_string()),
+        "BUS BUSY" => ElmError::Adapter(AdapterWord::BusBusy),
+        "DATA ERROR" => ElmError::Adapter(AdapterWord::DataError),
+        "FB ERROR" => ElmError::Adapter(AdapterWord::FbError),
+        "LV RESET" => ElmError::Adapter(AdapterWord::LvReset),
+        "RX ERROR" => ElmError::Adapter(AdapterWord::RxError),
+        "ACT ALERT" => ElmError::Adapter(AdapterWord::ActAlert),
         _ if l.starts_with("ERR") && l.len() == 5 && l[3..].bytes().all(|b| b.is_ascii_digit()) => {
-            ElmError::Adapter(l.to_string())
+            ElmError::Adapter(AdapterWord::ErrNn)
         }
         _ => return None,
     })
@@ -185,19 +259,12 @@ impl Multi {
         let mut out = Vec::with_capacity(self.len);
         for (i, (index, data)) in self.frames.into_iter().enumerate() {
             if usize::from(index) != i % 16 {
-                return Err(ElmError::Garbled(format!(
-                    "frame {index:X} where frame {:X} belongs",
-                    i % 16
-                )));
+                return Err(ElmError::Garbled(Garbled::MissingFrame));
             }
             out.extend_from_slice(&data);
         }
         if out.len() < self.len {
-            return Err(ElmError::Garbled(format!(
-                "{} of {} bytes came",
-                out.len(),
-                self.len
-            )));
+            return Err(ElmError::Garbled(Garbled::BadLength));
         }
         out.truncate(self.len);
         Ok(out)
@@ -239,18 +306,20 @@ pub fn messages(lines: &[String]) -> Result<Vec<Vec<u8>>, ElmError> {
             let index = u8::from_str_radix(index, 16)
                 .ok()
                 .filter(|i| *i < 16)
-                .ok_or_else(|| ElmError::Garbled(line.clone()))?;
-            let data = hex_bytes(data).ok_or_else(|| ElmError::Garbled(line.clone()))?;
+                .ok_or(ElmError::Garbled(Garbled::UnparsedLine))?;
+            let data = hex_bytes(data).ok_or(ElmError::Garbled(Garbled::UnparsedLine))?;
+            // A frame with no length before it: the answer's start is
+            // missing.
             let m = multi
                 .as_mut()
-                .ok_or_else(|| ElmError::Garbled(line.clone()))?;
+                .ok_or(ElmError::Garbled(Garbled::MissingFrame))?;
             m.frames.push((index, data));
             continue;
         }
         if let Some(m) = multi.take() {
             out.push(m.join()?);
         }
-        out.push(hex_bytes(&compact).ok_or_else(|| ElmError::Garbled(line.clone()))?);
+        out.push(hex_bytes(&compact).ok_or(ElmError::Garbled(Garbled::UnparsedLine))?);
     }
     if let Some(m) = multi.take() {
         out.push(m.join()?);
@@ -261,7 +330,7 @@ pub fn messages(lines: &[String]) -> Result<Vec<Vec<u8>>, ElmError> {
     Err(error.unwrap_or(if searching {
         ElmError::Searching
     } else {
-        ElmError::Garbled(String::new())
+        ElmError::Garbled(Garbled::Empty)
     }))
 }
 
@@ -317,9 +386,9 @@ impl<T: Transport> Elm<T> {
         loop {
             let now = Instant::now();
             if now >= end {
-                let partial = self.reader.partial();
+                // What came without a prompt is the adapter's: dropped.
                 self.reader.clear();
-                return Err(ElmError::NoPrompt(partial.trim().to_string()));
+                return Err(ElmError::NoPrompt);
             }
             chunk.clear();
             self.ftdi
@@ -355,8 +424,9 @@ impl<T: Transport> Elm<T> {
         Ok(identity(&lines))
     }
 
-    /// Echo, linefeeds, spaces and headers off, protocol automatic.
-    pub fn setup(&mut self) -> Result<(), ElmError> {
+    /// Echo, linefeeds, spaces and headers off, protocol automatic; the
+    /// command that failed, and why.
+    pub fn setup(&mut self) -> Result<(), (At, ElmError)> {
         for at in [
             At::EchoOff,
             At::LinefeedsOff,
@@ -364,13 +434,9 @@ impl<T: Transport> Elm<T> {
             At::HeadersOff,
             At::ProtocolAuto,
         ] {
-            let lines = self.at(at)?;
+            let lines = self.at(at).map_err(|e| (at, e))?;
             if !lines.iter().any(|l| l.eq_ignore_ascii_case("OK")) {
-                return Err(ElmError::Garbled(format!(
-                    "{}: {}",
-                    at.text(),
-                    lines.join(" ")
-                )));
+                return Err((at, ElmError::Garbled(Garbled::OtherAnswer)));
             }
         }
         Ok(())
@@ -432,9 +498,15 @@ mod tests {
             ("CAN ERROR", ElmError::CanError),
             ("?", ElmError::Unknown),
             ("STOPPED", ElmError::Stopped),
-            ("BUS BUSY", ElmError::Adapter("BUS BUSY".into())),
-            ("<DATA ERROR", ElmError::Adapter("DATA ERROR".into())),
-            ("ERR94", ElmError::Adapter("ERR94".into())),
+            ("BUS ERROR", ElmError::BusError),
+            ("BUFFER FULL", ElmError::BufferFull),
+            ("BUS BUSY", ElmError::Adapter(AdapterWord::BusBusy)),
+            ("<DATA ERROR", ElmError::Adapter(AdapterWord::DataError)),
+            ("FB ERROR", ElmError::Adapter(AdapterWord::FbError)),
+            ("LV RESET", ElmError::Adapter(AdapterWord::LvReset)),
+            ("RX ERROR", ElmError::Adapter(AdapterWord::RxError)),
+            ("ACT ALERT", ElmError::Adapter(AdapterWord::ActAlert)),
+            ("ERR94", ElmError::Adapter(AdapterWord::ErrNn)),
         ];
         for (text, error) in cases {
             assert_eq!(error_of(text), Some(error.clone()), "{text}");
@@ -442,6 +514,17 @@ mod tests {
         }
         assert_eq!(error_of("410D32"), None);
         assert_eq!(error_of("BUS INIT: ...OK"), None);
+        // Each is a code; nothing of the adapter's text is kept.
+        for (text, code, detail) in [
+            ("BUS BUSY", "adapter_error", Some("bus_busy")),
+            ("ERR94", "adapter_error", Some("err_nn")),
+            ("BUS ERROR", "bus_error", None),
+            ("BUFFER FULL", "buffer_full", None),
+        ] {
+            let e = error_of(text).unwrap();
+            assert_eq!((e.code(), e.detail()), (code, detail), "{text}");
+            assert!(!format!("{e:?}").contains("94"), "{e:?}");
+        }
     }
 
     #[test]
@@ -458,7 +541,7 @@ mod tests {
             messages(&ls("SEARCHING...\rUNABLE TO CONNECT\r")),
             Err(ElmError::UnableToConnect)
         );
-        assert_eq!(messages(&ls("")), Err(ElmError::Garbled(String::new())));
+        assert_eq!(messages(&ls("")), Err(ElmError::Garbled(Garbled::Empty)));
     }
 
     #[test]
@@ -470,34 +553,54 @@ mod tests {
                 vec![0x41, 0x00, 0x80, 0x08, 0x00, 0x01]
             ])
         );
-        assert!(matches!(messages(&ls("41ZZ\r")), Err(ElmError::Garbled(_))));
-        assert!(matches!(messages(&ls("410\r")), Err(ElmError::Garbled(_))));
+        assert_eq!(
+            messages(&ls("41ZZ\r")),
+            Err(ElmError::Garbled(Garbled::UnparsedLine))
+        );
+        // Three hex digits are a longer answer's length, and no frame came.
+        assert_eq!(
+            messages(&ls("410\r")),
+            Err(ElmError::Garbled(Garbled::BadLength))
+        );
     }
 
     #[test]
     fn a_multi_frame_vin_is_joined_by_its_line_indices() {
-        // 20 bytes: 49 02 01 and 17 characters (a made-up VIN).
-        let answer = "014\r0:49020131465445\r1:53543056454830\r2:30303030303155\r";
+        // 20 bytes: 49 02 01 and 17 characters (a made-up VIN whose first
+        // character, 0, begins no maker's identifier).
+        let answer = "014\r0:49020130465445\r1:53543056454830\r2:30303030303155\r";
         let m = messages(&ls(answer)).unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].len(), 20);
         assert_eq!(&m[0][..3], &[0x49, 0x02, 0x01]);
-        assert_eq!(&m[0][3..], b"1FTEST0VEH0000001");
+        assert_eq!(&m[0][3..], b"0FTEST0VEH0000001");
         // Frames out of order are put back in order by their index.
-        let shuffled = "014\r2:30303030303155\r0:49020131465445\r1:53543056454830\r";
+        let shuffled = "014\r2:30303030303155\r0:49020130465445\r1:53543056454830\r";
         assert_eq!(messages(&ls(shuffled)).unwrap(), m);
         // With spaces on, the same.
         let spaced =
-            "014\r0: 49 02 01 31 46 54 45\r1: 53 54 30 56 45 48 30\r2: 30 30 30 30 30 31 55\r";
+            "014\r0: 49 02 01 30 46 54 45\r1: 53 54 30 56 45 48 30\r2: 30 30 30 30 30 31 55\r";
         assert_eq!(messages(&ls(spaced)).unwrap(), m);
     }
 
     #[test]
     fn a_multi_frame_answer_with_a_missing_frame_is_garbled() {
-        let answer = "014\r0:49020131465445\r2:30303030303155\r";
-        assert!(matches!(messages(&ls(answer)), Err(ElmError::Garbled(_))));
+        let answer = "014\r0:49020130465445\r2:30303030303155\r";
+        assert_eq!(
+            messages(&ls(answer)),
+            Err(ElmError::Garbled(Garbled::MissingFrame))
+        );
         let orphan = "1:53543056454830\r";
-        assert!(matches!(messages(&ls(orphan)), Err(ElmError::Garbled(_))));
+        assert_eq!(
+            messages(&ls(orphan)),
+            Err(ElmError::Garbled(Garbled::MissingFrame))
+        );
+        // Every frame, and fewer bytes than the length says.
+        let short = "018\r0:49020130465445\r1:53543056454830\r2:30303030303155\r";
+        assert_eq!(
+            messages(&ls(short)),
+            Err(ElmError::Garbled(Garbled::BadLength))
+        );
     }
 
     #[test]

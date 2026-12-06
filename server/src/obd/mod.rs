@@ -248,10 +248,15 @@ pub fn main(args: &[String]) -> i32 {
     code
 }
 
+/// A failed run: `error` and, unless it is null, `detail`. A detail is
+/// the agent's own words or a code, never the adapter's text.
 fn failed(mut out: Map<String, Value>, error: &str, detail: impl Into<Value>) -> (Value, i32) {
     out.insert("ok".into(), json!(false));
     out.insert("error".into(), json!(error));
-    out.insert("detail".into(), detail.into());
+    let detail = detail.into();
+    if !detail.is_null() {
+        out.insert("detail".into(), detail);
+    }
     (Value::Object(out), EXIT_FAILED)
 }
 
@@ -498,22 +503,23 @@ fn connect<T: Transport>(
             Err(e) => tried.push(json!({"baud": baud, "error": e.code()})),
         }
     }
+    // `tried` names each speed and how it failed.
     out.insert("tried".into(), json!(tried));
-    Err(ElmError::NoPrompt(format!(
-        "no ELM327 answered at {}",
-        bauds
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    )))
+    Err(ElmError::NoPrompt)
 }
 
+/// An error as a code, and the closed code under it when there is one:
+/// never the adapter's text (ADR-016 decision 8).
 fn error_json(e: &ElmError) -> Value {
     match e.detail() {
-        Some(d) if !d.is_empty() => json!({"error": e.code(), "detail": d}),
-        _ => json!({"error": e.code()}),
+        Some(d) => json!({"error": e.code(), "detail": d}),
+        None => json!({"error": e.code()}),
     }
+}
+
+/// An answer that is not what the agent can read, as its code.
+fn garbled(what: elm::Garbled) -> Value {
+    error_json(&ElmError::Garbled(what))
 }
 
 /// The protocol from `ATDPN`: its number, name, whether the interface found
@@ -525,14 +531,14 @@ fn protocol<T: Transport>(elm: &mut Elm<T>) -> (Value, Option<bool>) {
             let (auto, digit) = match text.as_bytes() {
                 [b'A', d] => (true, char::from(*d)),
                 [d] => (false, char::from(*d)),
-                _ => return (json!({"error": "garbled", "detail": text}), None),
+                _ => return (garbled(elm::Garbled::UnparsedLine), None),
             };
             match pids::protocol(digit) {
                 Some((name, can)) => (
                     json!({"number": digit.to_string(), "name": name, "automatic": auto}),
                     Some(can),
                 ),
-                None => (json!({"error": "garbled", "detail": text}), None),
+                None => (garbled(elm::Garbled::UnparsedLine), None),
             }
         }
         Err(e) => (error_json(&e), None),
@@ -557,7 +563,8 @@ fn supported<T: Transport>(elm: &mut Elm<T>) -> Result<Vec<u8>, ElmError> {
             }
         }
         if base == 0 && found.is_empty() {
-            return Err(ElmError::Garbled("no bitmap in the answer to 0100".into()));
+            // An answer, with no bitmap for 0100 in it.
+            return Err(ElmError::Garbled(elm::Garbled::OtherAnswer));
         }
         all.extend_from_slice(&found);
         let next = base.checked_add(0x20);
@@ -606,7 +613,7 @@ fn read_one<T: Transport>(elm: &mut Elm<T>, pid: u8, offered: &[u8]) -> Value {
     else {
         v["ok"] = json!(false);
         v["error"] = json!("garbled");
-        v["detail"] = json!("no answer for this PID");
+        v["detail"] = json!(elm::Garbled::OtherAnswer.code());
         return v;
     };
     v["raw"] = json!(pids::hex(data));
@@ -616,10 +623,10 @@ fn read_one<T: Transport>(elm: &mut Elm<T>, pid: u8, offered: &[u8]) -> Value {
             v["value"] = json!(value);
             v["unit"] = json!(named.map(|p| p.unit));
         }
-        Some(Err(e)) => {
+        Some(Err(_)) => {
             v["ok"] = json!(false);
             v["error"] = json!("garbled");
-            v["detail"] = json!(e);
+            v["detail"] = json!(elm::Garbled::BadLength.code());
         }
         None if pids::is_bitmap(pid) => {
             v["ok"] = json!(true);
@@ -674,12 +681,14 @@ pub fn session<T: Transport>(
     let (baud, identity) = match connect(&mut elm, &bauds, &mut out) {
         Ok(pair) => pair,
         Err(ElmError::Transport(e)) => return failed(out, "transport", e),
-        Err(e) => return failed(out, "no_prompt", e.detail().unwrap_or_default().to_string()),
+        Err(_) => return failed(out, "no_prompt", Value::Null),
     };
     out.insert("baud".into(), json!(baud));
-    if let Err(e) = elm.setup() {
+    if let Err((at, e)) = elm.setup() {
         out.insert("interface".into(), json!({"id": identity}));
-        return failed(out, "setup_failed", error_json(&e));
+        let mut detail = error_json(&e);
+        detail["at"] = json!(at.text());
+        return failed(out, "setup_failed", detail);
     }
     let mut interface = json!({"id": identity});
     if *verb == Verb::Probe {
@@ -699,7 +708,7 @@ pub fn session<T: Transport>(
                     let text = lines.first().cloned().unwrap_or_default();
                     match text.trim_end_matches(['V', 'v']).trim().parse::<f64>() {
                         Ok(v) => json!({"value": v, "unit": "V"}),
-                        Err(_) => json!({"error": "garbled", "detail": text}),
+                        Err(_) => garbled(elm::Garbled::UnparsedLine),
                     }
                 }
                 Err(e) => error_json(&e),
@@ -784,7 +793,7 @@ mod tests {
             .answer("ATDPN", &["A6"])
             .answer(
                 "0902",
-                &["014\r0:49020131465445\r1:53543056454830\r2:30303030303155"],
+                &["014\r0:49020130465445\r1:53543056454830\r2:30303030303155"],
             )
             .answer("010D", &["410D32"])
             .answer("010C", &["410C1AF8"])
@@ -827,7 +836,7 @@ mod tests {
             v["protocol"],
             json!({"number": "6", "name": "ISO 15765-4 CAN (11 bit, 500 kbaud)", "automatic": true})
         );
-        assert_eq!(v["vin"], json!("1FTEST0VEH0000001"));
+        assert_eq!(v["vin"], json!("0FTEST0VEH0000001"));
         let supported: Vec<String> = serde_json::from_value(v["supported"].clone()).unwrap();
         for pid in ["0C", "0D", "20", "21", "2F", "40", "42"] {
             assert!(supported.contains(&pid.to_string()), "{pid}");
@@ -905,6 +914,59 @@ mod tests {
         assert_eq!(v["values"][0]["ok"], json!(false));
         assert_eq!(v["values"][0]["error"], json!("no_data"));
         assert!(v["values"][0].get("value").is_none());
+    }
+
+    /// A garbled multi-frame VIN answer through probe (a frame missing)
+    /// answers its code, and the JSON holds no byte of the answer.
+    #[test]
+    fn a_garbled_vin_leaves_no_byte_of_itself_in_the_json() {
+        let car = can_car(38_400).answer("0902", &["014\r0:49020130465445\r2:30303030303155"]);
+        let (v, code, _) = run_fake(car, &Verb::Probe, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(
+            v["vin"],
+            json!({"error": "garbled", "detail": "missing_frame"})
+        );
+        let text = v.to_string();
+        for piece in [
+            "4902",
+            "49 02",
+            "0130",
+            "465445",
+            "3030303030",
+            "0FTE",
+            "000001U",
+        ] {
+            assert!(!text.contains(piece), "{piece} in {text}");
+        }
+    }
+
+    /// The adapter's error words, and an answer the agent cannot read, are
+    /// codes in the JSON, never the adapter's text.
+    #[test]
+    fn an_answer_that_is_no_value_is_a_code() {
+        let car = can_car(38_400)
+            .answer("010D", &["BUS BUSY"])
+            .answer("010C", &["ERR94"])
+            .answer("0105", &["41 0X 7B"])
+            .answer("012F", &["410C1AF8"]);
+        let (v, code, _) = run_fake(car, &Verb::Read(vec![0x0D, 0x0C, 0x05, 0x2F]), None);
+        assert_eq!(code, 0, "{v}");
+        let values = &v["values"];
+        assert_eq!(
+            (&values[0]["error"], &values[0]["detail"]),
+            (&json!("adapter_error"), &json!("bus_busy"))
+        );
+        assert_eq!(values[1]["detail"], json!("err_nn"));
+        assert_eq!(
+            (&values[2]["error"], &values[2]["detail"]),
+            (&json!("garbled"), &json!("unparsed_line"))
+        );
+        assert_eq!(values[3]["detail"], json!("other_answer"));
+        let text = v["values"].to_string();
+        for piece in ["BUS", "ERR", "94", "0X", "1AF8"] {
+            assert!(!text.contains(piece), "{piece} in {text}");
+        }
     }
 
     #[test]
