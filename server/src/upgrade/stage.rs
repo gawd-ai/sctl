@@ -623,7 +623,13 @@ pub fn ramboot_conf(current: &str, files: &[ArtifactFile], mirror_base: &str) ->
 pub async fn run(ctx: Context, req: Request, handle: Arc<Handle>) {
     let state = handle.current();
     match stage(&ctx, &req, &handle).await {
-        Ok(()) => {}
+        Ok(()) => {
+            // The helper's restart is to end this process. Where it did not
+            // (ADR-016 decision 11), this agent still answers, and reports
+            // what the helper writes: it watches the state file until the
+            // outcome is in.
+            tokio::spawn(super::watch::watch_until_done(handle));
+        }
         Err(refusal) => {
             warn!("upgrade: not applied: {refusal}");
             handle.set(state.not_applied(refusal.reason, refusal.detail));
@@ -1928,6 +1934,58 @@ mod tests {
         for (role, bytes) in &new {
             assert_eq!(&unit.cached(role), bytes, "{role}");
         }
+    }
+
+    /// The agent that staged watches the state file after the hand-off
+    /// (ADR-016 decision 11): a helper whose restart did not end it writes
+    /// `rolled_back`, and the agent that still answers reports it, where it
+    /// said `applying` for good.
+    #[tokio::test]
+    async fn the_agent_that_staged_reports_what_its_helper_writes() {
+        let new = release();
+        let unit = RambootUnit::new("watch", &[], &new).await;
+        let written = unit.dir.join("rolled-back.json");
+        let state_file = unit.handle.path().to_path_buf();
+        let tmp = state_file.with_extension("json.helper");
+        std::fs::write(
+            &written,
+            serde_json::to_vec(
+                &UpgradeState::staging(Some("r-1".into()), FROM, TO)
+                    .with_phase(Phase::Applying)
+                    .finished(Outcome::RolledBack),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // The stand-in helper: written whole beside the state, renamed
+        // over it, as the helper writes it. Paths of this test's own.
+        std::fs::write(
+            unit.dir.join("helper.sh"),
+            format!(
+                "cp '{}' '{}' && mv '{}' '{}'\n",
+                written.display(),
+                tmp.display(),
+                tmp.display(),
+                state_file.display()
+            ),
+        )
+        .unwrap();
+
+        let state = unit.ask().await;
+        assert!(
+            state.phase == Phase::Applying || state.outcome == Some(Outcome::RolledBack),
+            "{state:?}"
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while unit.handle.current().outcome != Some(Outcome::RolledBack) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the agent still says {:?}",
+                unit.handle.current()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(unit.handle.current().phase, Phase::Done);
     }
 
     #[test]
