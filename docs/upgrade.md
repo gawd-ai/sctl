@@ -214,7 +214,26 @@ pinned in RAM until the next request; a cut download keeps it, to resume, and
 so does a check that refused some files. The stages of other versions are
 removed, and so is what the stage of an agent before 0.6.15 left in the cache
 itself (its helper's copy of the binary, its plan, its log, its
-`ramboot.conf.new`, its lock) once no helper holds that lock.
+`ramboot.conf.new`, its lock) once no helper holds that lock. Once an
+upgrade's outcome is final, the agent removes that upgrade's stage whole as
+soon as no helper holds its lock (0.6.15): at start, when the state on flash
+names an outcome only a hand-off gives (`ok`, `rolled_back`, `needs_hands`),
+or when the start itself settles a helper that never reported; and when its
+watcher has seen the helper write its outcome, whatever it is, and the helper
+has let go of its lock (it exits right after it writes; the watcher waits at
+most 30 s). For an upgrade from a version below 0.6.15 that is what its helper
+left in the cache itself. A `needs_hands` stage keeps its `log`, a few KB, the
+helper's whole record for the person the outcome asks for (the state carries
+its last KiB); the next request, the version's next stage or a reboot removes
+it. A stage before the hand-off (a cut download, a check that refused some
+files) is kept, to resume, and so is a stage whose lock a helper holds, an
+upgrade `applying` included. The cache's payloads and the names the boot
+fetcher reads are never touched. Before, the stage stayed in RAM until the
+next request or a reboot: the helper's copy of the agent, its plan, its log
+and its conf, 9.5 MB on a bench RUT241, on units with as little as 12 MB
+free. On the other layouts the stage is on persistent storage and stays until
+the next request's sweep, as before: a rolled-back version's downloads there
+serve a retry with nothing to fetch.
 
 An agent with no `install.json` reports `layout: null` and refuses to upgrade
 ("no install.json: this device was installed before 0.6.7"). The last hand
@@ -433,7 +452,9 @@ finished state (the fleet does not need it; it is for a person at the box).
    restart is to end it, and where it did not (0.6.15, ADR-016 decision 11),
    it still reports what the helper wrote instead of `applying` for good.
 7. **The helper** (state machine in `server/src/upgrade/apply.rs`, log in
-   `<stage>/log`, state in `<state_dir>/upgrade/state.json`):
+   `<stage>/log`, state in `<state_dir>/upgrade/state.json`; on `ramboot` the
+   stage goes once the outcome is final, its `log` kept after `needs_hands`,
+   [above](#targets-and-layouts)):
    1. waits 2 s so the 202 and the push leave;
    2. verifies every staged file's SHA-256 again;
    3. moves the staged files into place (`rename` beside the target, then
@@ -471,7 +492,9 @@ finished state (the fleet does not need it; it is for a person at the box).
    reboot emptied `/tmp`, holds no lock, and the state is settled by the
    running version. An old agent that starts after a rollback finds
    `rolled_back` and reports it. Whatever it finds, it reports on every
-   connection until `DELETE /api/upgrade` or the next request.
+   connection until `DELETE /api/upgrade` or the next request. On
+   `ramboot` it removes the stage of a settled upgrade once no helper holds
+   its lock, at start or once its watcher has seen the outcome (0.6.15).
 
 One upgrade at a time: the stage directory holds a `lock` (flock) taken by
 both the agent and the helper. Looking at a lock never creates its file
