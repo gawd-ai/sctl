@@ -1,0 +1,166 @@
+//! A byte-level fake of an FTDI-based ELM327 adapter and the car behind it,
+//! behind the same [`Transport`] the usbfs device implements: the FTDI and
+//! ELM layers run against it unchanged, so `probe`, `read` and `dtc` are
+//! tested end to end with no device.
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::ftdi::{baud_request, divisor, Transport, EP_IN, EP_OUT};
+
+/// What the fake saw, kept after the session has consumed it.
+#[derive(Default, Debug)]
+pub struct Seen {
+    /// Every line written to the adapter, without its `\r`, at any speed.
+    pub lines: Vec<String>,
+    /// Every vendor request: `(request, value, index)`.
+    pub vendor: Vec<(u8, u16, u16)>,
+}
+
+pub struct FakeAdapter {
+    /// The speed the adapter's UART runs at.
+    speed: u32,
+    /// The car's answers, by command; a command with several answers gives
+    /// them in turn and then repeats the last.
+    script: HashMap<String, (Vec<String>, usize)>,
+    max_packet: usize,
+    current: Option<u32>,
+    echo: bool,
+    line: Vec<u8>,
+    rx: VecDeque<u8>,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl FakeAdapter {
+    pub fn new(speed: u32) -> Self {
+        Self {
+            speed,
+            script: HashMap::new(),
+            // Small packets, so an answer spans several and status bytes
+            // fall in the middle of it.
+            max_packet: 16,
+            current: None,
+            echo: true,
+            line: Vec::new(),
+            rx: VecDeque::new(),
+            seen: Arc::default(),
+        }
+    }
+
+    /// Answer `command` with `answers` (lines separated by `\r`, no prompt).
+    pub fn answer(mut self, command: &str, answers: &[&str]) -> Self {
+        self.script.insert(
+            command.to_string(),
+            (answers.iter().map(ToString::to_string).collect(), 0),
+        );
+        self
+    }
+
+    pub fn seen(&self) -> Arc<Mutex<Seen>> {
+        self.seen.clone()
+    }
+
+    fn respond(&mut self, command: &str) -> String {
+        match command {
+            "ATZ" => {
+                self.echo = true;
+                return "\r\rELM327 v1.5".into();
+            }
+            "ATE0" => {
+                self.echo = false;
+                return "OK".into();
+            }
+            "ATL0" | "ATS0" | "ATH0" | "ATSP0" => return "OK".into(),
+            _ => {}
+        }
+        match self.script.get_mut(command) {
+            Some((answers, next)) => {
+                let i = (*next).min(answers.len() - 1);
+                *next += 1;
+                answers[i].clone()
+            }
+            None => "?".into(),
+        }
+    }
+
+    fn take_line(&mut self, line: &str) {
+        self.seen.lock().unwrap().lines.push(line.to_string());
+        if self.current != Some(self.speed) {
+            // At the wrong speed the adapter reads noise and answers it at
+            // its own: noise here, and no prompt.
+            self.rx.extend([0xF0, 0x0F, 0xFE, 0x80]);
+            return;
+        }
+        let echo = self.echo;
+        let answer = self.respond(line);
+        if echo {
+            self.rx.extend(line.bytes());
+            self.rx.push_back(b'\r');
+        }
+        self.rx.extend(answer.bytes());
+        self.rx.extend(b"\r\r>");
+    }
+}
+
+impl Transport for FakeAdapter {
+    fn vendor_out(&mut self, request: u8, value: u16, index: u16) -> io::Result<()> {
+        self.seen
+            .lock()
+            .unwrap()
+            .vendor
+            .push((request, value, index));
+        match (request, value) {
+            (3, _) => {
+                self.current = [9600, 19_200, 38_400, 57_600, 115_200, 230_400, 500_000]
+                    .into_iter()
+                    .find(|b| divisor(*b).map(|d| baud_request(d, false)) == Some((value, index)));
+            }
+            (0, 1) => self.rx.clear(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn bulk_in(&mut self, endpoint: u8, buf: &mut [u8], _timeout: Duration) -> io::Result<usize> {
+        assert_eq!(endpoint, EP_IN);
+        // At most two packets per transfer, each with its two status bytes.
+        let mut n = 0;
+        for _ in 0..2 {
+            if n + self.max_packet > buf.len() {
+                break;
+            }
+            buf[n] = 0x01;
+            buf[n + 1] = 0x60;
+            n += 2;
+            let take = self.rx.len().min(self.max_packet - 2);
+            for _ in 0..take {
+                buf[n] = self.rx.pop_front().unwrap_or(0);
+                n += 1;
+            }
+            if take < self.max_packet - 2 {
+                break;
+            }
+        }
+        Ok(n)
+    }
+
+    fn bulk_out(&mut self, endpoint: u8, data: &[u8], _timeout: Duration) -> io::Result<usize> {
+        assert_eq!(endpoint, EP_OUT);
+        for b in data {
+            if *b == b'\r' {
+                let line = String::from_utf8_lossy(&self.line).into_owned();
+                self.line.clear();
+                self.take_line(&line);
+            } else {
+                self.line.push(*b);
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn max_packet(&self) -> usize {
+        self.max_packet
+    }
+}

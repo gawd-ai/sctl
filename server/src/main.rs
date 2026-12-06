@@ -80,6 +80,11 @@ enum Command {
     Net {
         args: Vec<String>,
     },
+    /// `sctl obd <verb> ...`: a vehicle's OBD-II through a USB adapter
+    /// (ADR-015).
+    Obd {
+        args: Vec<String>,
+    },
     /// `sctl target`: the compile target.
     PrintTarget,
     /// `sctl install-info`: `install.json` with defaults applied.
@@ -132,6 +137,9 @@ async fn main() {
         }
         Command::Net { args } => {
             std::process::exit(sctl::net_tools::main(args).await);
+        }
+        Command::Obd { args } => {
+            std::process::exit(sctl::obd::main(&args));
         }
         Command::PrintTarget => {
             println!("{}", sctl::upgrade::TARGET);
@@ -319,6 +327,7 @@ where
                 "supervise" => Ok(Command::PrintHelp(supervise_help())),
                 "upgrade" => Ok(Command::PrintHelp(upgrade_help())),
                 "net" => Ok(Command::PrintHelp(sctl::net_tools::help())),
+                "obd" => Ok(Command::PrintHelp(sctl::obd::help())),
                 other => Err(format!("unknown help topic '{other}'")),
             }
         }
@@ -338,6 +347,10 @@ where
         "net" => {
             args.remove(0);
             Ok(Command::Net { args })
+        }
+        "obd" => {
+            args.remove(0);
+            Ok(Command::Obd { args })
         }
         "upgrade-apply" => {
             args.remove(0);
@@ -484,7 +497,7 @@ where
 fn main_help() -> &'static str {
     "Remote shell control service for Linux devices\n\n\
 Usage: sctl [COMMAND] [OPTIONS]\n\n\
-Commands:\n  serve      Run the HTTP/WS server (default when no subcommand is given)\n  supervise  Start and monitor the server process\n  upgrade    Upgrade this agent to a signed release (see `help upgrade`)\n  net        Network tools for runbooks: snmp, http, tcp (see `help net`)\n  help       Print this message or the help for a command\n\n\
+Commands:\n  serve      Run the HTTP/WS server (default when no subcommand is given)\n  supervise  Start and monitor the server process\n  upgrade    Upgrade this agent to a signed release (see `help upgrade`)\n  net        Network tools for runbooks: snmp, http, tcp (see `help net`)\n  obd        Read a vehicle's OBD-II through a USB adapter (see `help obd`)\n  help       Print this message or the help for a command\n\n\
 Options:\n  -h, --help     Print help\n  -V, --version  Print version"
 }
 
@@ -1505,6 +1518,25 @@ mod cli_tests {
         assert_eq!(parse(&["restart-apply", &format!("--dir={dir}")]), helper);
         assert!(parse(&["restart-apply"]).is_err());
         assert!(parse(&["restart-apply", "--stage", dir]).is_err());
+    }
+
+    #[test]
+    fn obd_takes_the_rest_of_the_line() {
+        assert_eq!(
+            parse(&["obd", "read", "speed", "--baud", "38400"]),
+            Ok(Command::Obd {
+                args: vec![
+                    "read".to_string(),
+                    "speed".to_string(),
+                    "--baud".to_string(),
+                    "38400".to_string()
+                ]
+            })
+        );
+        assert_eq!(
+            parse(&["help", "obd"]),
+            Ok(Command::PrintHelp(sctl::obd::help()))
+        );
     }
 
     #[test]
