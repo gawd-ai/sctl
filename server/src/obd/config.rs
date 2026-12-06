@@ -85,6 +85,11 @@ fn table(section: &toml::Value) -> Result<&toml::value::Table, Off> {
     section.as_table().ok_or(Off::ConfigInvalid("obd"))
 }
 
+/// Whether the section declares a link: a `link` key, whatever it holds.
+pub fn declares_link(section: &toml::Value) -> bool {
+    section.as_table().is_some_and(|t| t.contains_key("link"))
+}
+
 /// The section's `link`, which it must name.
 pub fn link(section: &toml::Value) -> Result<Link, Off> {
     match table(section)?.get("link") {

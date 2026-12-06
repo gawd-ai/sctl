@@ -86,7 +86,7 @@ Options:
                            person who looked: j1962, a car's OBD-II port
                            (default: link in the agent's [obd]; there is no
                            other default, and probe, read and dtc refuse
-                           without one)
+                           without one, or when [obd] declares another)
       --device <BBB/DDD>   The adapter's usbfs bus and device number (default:
                            the adapter [obd] names, else the one supported
                            adapter sysfs lists)
@@ -130,9 +130,10 @@ Exit 0 done; 1 failed (`error` says why: no_adapter, several_adapters,
 unsupported_chip, open_failed, claim_failed, no_prompt, setup_failed,
 voltage_unread, no_vehicle_power, no_car_answer, bus_mismatch, vin_changed,
 vin_unread, unpin_failed, config_invalid, config_unreadable, lock_failed);
-2 usage, link_required among it (no --link and no link in [obd]); 3
-refused (`refused` is held or tty_held, another run or program holds the
-adapter, or unsupported_vehicle, above 18 V; nothing was sent to the car)."
+2 usage, link_required (no --link and no link in [obd]) and link_conflict
+(--link and [obd] declare different links) among it; 3 refused (`refused`
+is held or tty_held, another run or program holds the adapter, or
+unsupported_vehicle, above 18 V; nothing was sent to the car)."
 }
 
 /// What a run does.
@@ -389,6 +390,32 @@ pub fn lock(dir: &Path) -> Result<nix::fcntl::Flock<File>, LockError> {
     )
 }
 
+/// Why a run has no link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoLink {
+    /// Neither `--link` nor a usable `link` in the section.
+    Required,
+    /// `--link` names this link, and the section declares another (a
+    /// `link` key that is not this one, `j1939` or a value the reader does
+    /// not read included).
+    Conflict(Link),
+}
+
+/// The link a run speaks on (ADR-016 decision 4): `--link`, else the
+/// section's. A person's `--link` stands for a section that declares no
+/// link, never against one that declares another.
+fn declared_link(option: Option<Link>, section: Option<&toml::Value>) -> Result<Link, NoLink> {
+    let configured = section.map(config::link);
+    match (option, configured) {
+        (Some(link), Some(Ok(configured))) if configured == link => Ok(link),
+        (Some(link), _) if section.is_some_and(config::declares_link) => {
+            Err(NoLink::Conflict(link))
+        }
+        (Some(link), _) | (None, Some(Ok(link))) => Ok(link),
+        (None, _) => Err(NoLink::Required),
+    }
+}
+
 /// Pick the adapter among what sysfs lists (ADR-016 decision 2): the one at
 /// `--device`, else the one `[obd] adapter` names (by its serial string or
 /// its port path), else the one supported adapter. Two or more are
@@ -508,25 +535,40 @@ fn run(verb: &Verb, options: &Options) -> (Value, i32) {
     let dir = PathBuf::from(agent.server.state_dir());
     let section = agent.obd.as_ref();
     // A declared link, with no default (ADR-016 decision 4): --link, else
-    // the section's. The bridge takes none.
-    let link = options
-        .link
-        .or_else(|| section.and_then(|s| config::link(s).ok()));
-    if link.is_none() && !matches!(verb, Verb::Bridge { .. }) {
-        if let Some(off) = section.and_then(|s| config::link(s).err()) {
-            out.insert(
-                "config".into(),
-                json!({"off": off.reason(), "field": off.field()}),
-            );
+    // the section's; two that disagree are no identified bus. The bridge
+    // takes none.
+    let link = match (declared_link(options.link, section), verb) {
+        (_, Verb::Bridge { .. }) => None,
+        (Ok(link), _) => Some(link),
+        (Err(no_link), _) => {
+            if let Some(section) = section {
+                out.insert(
+                    "config".into(),
+                    match config::link(section) {
+                        Ok(link) => json!({"link": link.name()}),
+                        Err(off) => json!({"off": off.reason(), "field": off.field()}),
+                    },
+                );
+            }
+            out.insert("ok".into(), json!(false));
+            let (error, detail) = match no_link {
+                NoLink::Required => (
+                    "link_required",
+                    "declare the bus: --link j1962, or link in the agent's [obd]; nothing was sent",
+                ),
+                NoLink::Conflict(option) => {
+                    out.insert("link".into(), json!(option.name()));
+                    (
+                        "link_conflict",
+                        "--link and the agent's [obd] link declare different buses; nothing was sent",
+                    )
+                }
+            };
+            out.insert("error".into(), json!(error));
+            out.insert("detail".into(), json!(detail));
+            return (Value::Object(out), EXIT_USAGE);
         }
-        out.insert("ok".into(), json!(false));
-        out.insert("error".into(), json!("link_required"));
-        out.insert(
-            "detail".into(),
-            json!("declare the bus: --link j1962, or link in the agent's [obd]; nothing was sent"),
-        );
-        return (Value::Object(out), EXIT_USAGE);
-    }
+    };
     // The configured adapter, unless --device names one.
     let key = match (options.device, section) {
         (Some(_), _) | (None, None) => None,
@@ -2012,6 +2054,78 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// --link and a section that declares another link (j1939, or a value
+    /// the reader does not read) are two declarations that disagree: exit
+    /// 2, link_conflict, naming both, before the lock, the scan or the
+    /// adapter. Nothing reaches the search a j1962 run would start.
+    #[test]
+    fn a_link_the_section_does_not_declare_is_refused_before_anything() {
+        let dir = std::env::temp_dir().join(format!("sctl-obd-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state");
+        for (link, config) in [
+            ("\"j1939\"", json!({"off": "link_not_built", "field": null})),
+            (
+                "\"auto\"",
+                json!({"off": "config_invalid", "field": "link"}),
+            ),
+            ("1962", json!({"off": "config_invalid", "field": "link"})),
+        ] {
+            let path = dir.join("sctl.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[server]\nstate_dir = \"{}\"\n[obd]\nlink = {link}\n",
+                    state.display()
+                ),
+            )
+            .unwrap();
+            let options = Options {
+                link: Some(Link::J1962),
+                config: Some(path.display().to_string()),
+                ..Options::default()
+            };
+            for verb in [Verb::Probe, Verb::Read(vec![0x0D]), Verb::Dtc] {
+                let (v, code) = run(&verb, &options);
+                assert_eq!(code, EXIT_USAGE, "{link}: {v}");
+                assert_eq!(v["error"], json!("link_conflict"), "{link}");
+                assert_eq!(v["link"], json!("j1962"));
+                assert_eq!(v["config"], config, "{link}");
+                assert!(!v.to_string().contains("auto"), "{v}");
+                assert!(!state.join(LOCK_FILE).exists(), "the lock was taken");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// --link stands alone, or with a section that declares the same link
+    /// or none; the section's link stands alone.
+    #[test]
+    fn the_declared_link() {
+        let section = |text: &str| -> toml::Value { toml::from_str(text).unwrap() };
+        let same = section("link = \"j1962\"");
+        let none = section("adapter = \"port:1-1.2\"");
+        let other = section("link = \"j1939\"");
+        let j1962 = Some(Link::J1962);
+        assert_eq!(declared_link(j1962, None), Ok(Link::J1962));
+        assert_eq!(declared_link(j1962, Some(&same)), Ok(Link::J1962));
+        assert_eq!(declared_link(j1962, Some(&none)), Ok(Link::J1962));
+        assert_eq!(declared_link(None, Some(&same)), Ok(Link::J1962));
+        assert_eq!(
+            declared_link(j1962, Some(&other)),
+            Err(NoLink::Conflict(Link::J1962))
+        );
+        assert_eq!(declared_link(None, Some(&other)), Err(NoLink::Required));
+        assert_eq!(declared_link(None, Some(&none)), Err(NoLink::Required));
+        assert_eq!(declared_link(None, None), Err(NoLink::Required));
+        // A section that is not a table declares nothing.
+        assert_eq!(
+            declared_link(j1962, Some(&toml::Value::Integer(5))),
+            Ok(Link::J1962)
+        );
     }
 
     /// The bridge takes the lock as every run does: a held lock refuses it,

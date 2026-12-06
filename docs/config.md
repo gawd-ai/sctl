@@ -368,7 +368,7 @@ start naming the reason and the field, never a value:
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `link` | none (required) | The bus the unit is plugged into, declared by a person who looked: `"j1962"`, a car's OBD-II port. There is no default and no `auto`; `"j1939"` is reserved. `sctl obd probe`, `read` and `dtc` refuse without it or `--link j1962` (exit 2, `link_required`). |
+| `link` | none (required) | The bus the unit is plugged into, declared by a person who looked: `"j1962"`, a car's OBD-II port. There is no default and no `auto`; `"j1939"` is reserved. `sctl obd probe`, `read` and `dtc` refuse without it or `--link j1962` (exit 2, `link_required`). `--link` stands for a section that declares no `link`, never against one that declares another: a `link` that is not the one `--link` names (`"j1939"` or a value the reader does not read included) refuses the run (exit 2, `link_conflict`, naming both) before anything is sent. |
 | `adapter` | the one supported adapter | Which adapter to use, by a name that holds when it is plugged in again: `"serial:<the chip's serial string>"` (1 to 64 bytes of printable ASCII, sysfs `serial`) or `"port:<the sysfs port path>"` (`1-1.2`), never a usbfs device number. Absent, the one supported adapter is used; two or more are refused `several_adapters` and nothing is claimed. `--device` overrides it. |
 
 A key the reader does not know is ignored. The cadences and thresholds are
