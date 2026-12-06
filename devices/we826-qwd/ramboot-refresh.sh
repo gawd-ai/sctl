@@ -178,7 +178,7 @@ known_as() {
         1e0caaa8e01ed57066ae08f9c70102e37f64025810a65c352c631952cc643cf3) echo "init, single-shot, 05-31" ;; # secret-scan: allow
         a43dbb0d8af0a8eacb40973e00969bae68d21787d17a82c43282e0197ead0ee0) echo "init, supervised, 8be5f2b" ;; # secret-scan: allow
         f0b8c0b88694507ca1d072a324de8ba795ef8a67068f8492a3ee4bbbc835ffb2) echo "init, supervised with log cap, c97ad7a" ;; # secret-scan: allow
-        96ca1a6d768d594529d0d3d53f26a97aeb13df782751fc2e06e085644d60371d) echo "init, stop proven and its own restart, TRD-13" ;; # secret-scan: allow
+        1f92f2d9e68fb0922edcd6c53fe9e6d24e5a69ddf3a09a979d1fc84ff0292c0e) echo "init, stop proven, its own restart, a loop that waits, TRD-13" ;; # secret-scan: allow
         3e5eea75efcb574a2341818ed324ab384f82ac8ffe2b7992f2566a19ca6a578b) echo "ramboot.sh, 05-31" ;; # secret-scan: allow
         5ba9fbe2ff26bfb2fa9f978fc1cec0d6bba2f7669fbdf083dcaa317be2f8ac32) echo "ramboot.sh with wanpref, 6af8aa1" ;; # secret-scan: allow
         ce83b20ac07a7ccc2a1da47503d2513302a71f0ab531d09367091543c88108f7) echo "ramboot.sh with cache gate, c97ad7a" ;; # secret-scan: allow

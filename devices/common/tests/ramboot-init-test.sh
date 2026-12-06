@@ -64,17 +64,22 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM
 
 # The shipped bounds, before the copy shortens them.
-if grep -qx 'SUP_STOP_SECS=5' "$INIT" && grep -qx 'DAEMON_STOP_SECS=10' "$INIT"; then
-    ok "the init waits 5 s for its supervisor and 10 s for its daemon before KILL"
+if grep -qx 'SUP_STOP_SECS=5' "$INIT" && grep -qx 'DAEMON_STOP_SECS=10' "$INIT" &&
+    grep -qx 'KILL_WAIT_SECS=5' "$INIT"; then
+    ok "the init waits 5 s for its supervisor and 10 s for its daemon before KILL, and 5 s after it"
 else
-    bad "the init waits 5 s for its supervisor and 10 s for its daemon before KILL" \
-        "$(grep -E '^(SUP|DAEMON)_STOP_SECS=' "$INIT" | tr '\n' ' ')"
+    bad "the init waits 5 s for its supervisor and 10 s for its daemon before KILL, and 5 s after it" \
+        "$(grep -E '^(SUP_STOP|DAEMON_STOP|KILL_WAIT)_SECS=' "$INIT" | tr '\n' ' ')"
 fi
 
 # The unit, in the scratch directory.
 mkdir -p "$T/etc" "$T/run" "$T/log"
 : > "$T/etc/ramboot.conf"
 ln -s "$(command -v sleep)" "$T/sctl-daemon"
+# Two more names for sleep, so that pids_of tells them from a daemon: a
+# loop that ends on TERM, and the parent of a process that outlives KILL.
+ln -s "$(command -v sleep)" "$T/old-loop"
+ln -s "$(command -v sleep)" "$T/stuck-parent"
 printf '#!/bin/sh\nexec %s/sctl-daemon 3600\n' "$T" > "$T/etc/ramboot.sh"
 chmod 0755 "$T/etc/ramboot.sh"
 
@@ -90,6 +95,7 @@ sed \
     -e "s|^RESPAWN_SECS=.*|RESPAWN_SECS=1|" \
     -e "s|^SUP_STOP_SECS=.*|SUP_STOP_SECS=2|" \
     -e "s|^DAEMON_STOP_SECS=.*|DAEMON_STOP_SECS=2|" \
+    -e "s|^KILL_WAIT_SECS=.*|KILL_WAIT_SECS=1|" \
     "$INIT" > "$T/init"
 for var in WRAPPER CONFIG DISABLED PID_FILE SUP_PID_FILE LOG_FILE; do
     grep -q "^$var=$T/" "$T/init" || { echo "the copy did not move $var" >&2; exit 1; }
@@ -110,6 +116,37 @@ restart() {
     start "$@"
 }
 . "$initscript"
+"$action" "$@"
+EOF
+
+# A stand-in for OpenWrt's /etc/rc.common with procd, the shape the
+# RUT241's shared init runs under: its restart is defined before it sources
+# the init, and its procd block, after, defines procd's functions and its own
+# start and stop. Only those two are redefined, so the init's restart is the
+# one that runs. Each writes a line to $PROCD_DIR/calls and the traps in
+# force to $PROCD_DIR/<name>.trap.
+cat > "$T/procd-rc" <<'EOF'
+initscript=$1
+action=$2
+shift 2
+start() { return 0; }
+stop() { return 0; }
+restart() {
+    trap '' TERM
+    stop "$@"
+    trap - TERM
+    start "$@"
+}
+. "$initscript"
+procd_open_instance() { :; }
+start() {
+    echo start >> "$PROCD_DIR/calls"
+    trap > "$PROCD_DIR/start.trap"
+}
+stop() {
+    echo stop >> "$PROCD_DIR/calls"
+    trap > "$PROCD_DIR/stop.trap"
+}
 "$action" "$@"
 EOF
 
@@ -224,6 +261,89 @@ suite() {
     ZOMBIE_PARENT=
     rm -f "$SUP_PIDS" "$DAEMON_PIDS"
     reap
+
+    # A daemon that outlives even KILL (a zombie no one reaps, whose parent
+    # this test started), named by the daemon's pidfile, beside a loop that
+    # ends on TERM. restart says so and returns 1, and still leaves one
+    # supervisor, which starts the agent once that process is gone, never
+    # beside it. A stop that ended the loop and not its daemon used to leave
+    # the unit with no loop at all, and start refused while the daemon ran.
+    $SH -c "$T/old-loop 60 </dev/null >/dev/null 2>&1 & echo \$! > $SUP_PIDS"
+    $SH -c "sleep 0 & echo \$! > $DAEMON_PIDS; exec $T/stuck-parent 60" &
+    ZOMBIE_PARENT=$!
+    sleep 1
+    stuck=$(cat "$DAEMON_PIDS" 2>/dev/null)
+    run_init "$SH" restart
+    rc=$?
+    if [ "$rc" = 1 ] && grep -q "daemon (pid $stuck) is still running" "$T/err" &&
+        [ "$(count_of "$T/old-loop")" = 0 ] && [ "$(count_of "$T/rc.common")" = 1 ] &&
+        [ "$(cat "$SUP_PIDS" 2>/dev/null)" = "$(pids_of "$T/rc.common")" ] &&
+        [ "$(count_of "$T/sctl-daemon")" = 0 ] && [ "$(cat "$DAEMON_PIDS" 2>/dev/null)" = "$stuck" ]; then
+        ok "a daemon stop cannot end: restart returns 1 and leaves one supervisor, waiting, and no second daemon"
+    else
+        bad "a daemon stop cannot end: restart returns 1 and leaves one supervisor, waiting, and no second daemon" \
+            "rc=$rc stuck=$stuck $(state)"
+    fi
+    if run_init "$SH" start && grep -q "supervisor already running" "$T/out" &&
+        [ "$(count_of "$T/rc.common")" = 1 ] && [ "$(count_of "$T/sctl-daemon")" = 0 ]; then
+        ok "start while that supervisor waits starts nothing beside it"
+    else
+        bad "start while that supervisor waits starts nothing beside it" "$(state) out: $(tr '\n' ' ' < "$T/out")"
+    fi
+    kill -9 "$ZOMBIE_PARENT" 2>/dev/null
+    wait "$ZOMBIE_PARENT" 2>/dev/null
+    ZOMBIE_PARENT=
+    daemon_up
+    if one_of_each; then
+        ok "once that process is gone, the supervisor starts the daemon: one of each"
+    else
+        bad "once that process is gone, the supervisor starts the daemon: one of each" "$(state)"
+    fi
+    run_init "$SH" stop
+    reap
+
+    # The same process with no loop at all, as a stop leaves it: start
+    # starts one supervisor, which waits for it.
+    $SH -c "sleep 0 & echo \$! > $DAEMON_PIDS; exec $T/stuck-parent 60" &
+    ZOMBIE_PARENT=$!
+    sleep 1
+    stuck=$(cat "$DAEMON_PIDS" 2>/dev/null)
+    run_init "$SH" start
+    rc=$?
+    sleep 1
+    if [ "$rc" = 0 ] && [ "$(count_of "$T/rc.common")" = 1 ] && [ "$(count_of "$T/sctl-daemon")" = 0 ] &&
+        [ "$(cat "$SUP_PIDS" 2>/dev/null)" = "$(pids_of "$T/rc.common")" ]; then
+        ok "start beside a daemon with no supervisor starts one supervisor, which waits for it"
+    else
+        bad "start beside a daemon with no supervisor starts one supervisor, which waits for it" \
+            "rc=$rc stuck=$stuck $(state) out: $(tr '\n' ' ' < "$T/out")"
+    fi
+    kill -9 "$ZOMBIE_PARENT" 2>/dev/null
+    wait "$ZOMBIE_PARENT" 2>/dev/null
+    ZOMBIE_PARENT=
+    daemon_up
+    if one_of_each; then
+        ok "and starts the daemon once it is gone"
+    else
+        bad "and starts the daemon once it is gone" "$(state)"
+    fi
+    run_init "$SH" stop
+    reap
+
+    # Under procd, the init's restart runs procd's stop, then its start,
+    # with TERM ignored around the stop only, as rc.common's restart does,
+    # and nothing of its own.
+    P=$(mktemp -d "$T/procd.XXXXXX")
+    PROCD_DIR=$P $SH "$T/procd-rc" "$T/init" restart > "$T/out" 2> "$T/err"
+    rc=$?
+    if [ "$rc" = 0 ] && [ "$(tr '\n' ' ' < "$P/calls")" = "stop start " ] &&
+        grep -q TERM "$P/stop.trap" && ! grep -q TERM "$P/start.trap" &&
+        [ "$(count_of "$T/rc.common")" = 0 ] && [ ! -e "$SUP_PIDS" ] && [ ! -e "$DAEMON_PIDS" ]; then
+        ok "under procd, restart runs procd's stop with TERM ignored, then its start with TERM back"
+    else
+        bad "under procd, restart runs procd's stop with TERM ignored, then its start with TERM back" \
+            "rc=$rc calls: $(tr '\n' ' ' < "$P/calls" 2>/dev/null) stop traps: $(tr '\n' ' ' < "$P/stop.trap" 2>/dev/null) start traps: $(tr '\n' ' ' < "$P/start.trap" 2>/dev/null) $(state)"
+    fi
 }
 
 suite sh
