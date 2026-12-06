@@ -1,16 +1,22 @@
 //! `sctl obd`: a vehicle's OBD-II read through a USB adapter the agent
-//! drives itself (ADR-015, TRD-12).
+//! drives itself (ADR-015, TRD-12), in a build with the `obd` feature only,
+//! and never on a bus it has not identified (ADR-016, TRD-13).
 //!
 //! - [`config`]: what `[obd]` asks for (ADR-016 decision 2)
+//! - [`safety`]: the bus identified before any request, and the bus errors
+//!   that end a run (ADR-016 decisions 5 and 6)
+//! - [`pin`]: the remembered protocol, `obd.link`
 //! - [`usbfs`]: the adapter found in sysfs and driven through usbfs ioctls
 //! - [`ftdi`]: the adapter's USB serial chip
 //! - [`elm`]: the ELM327 dialogue
 //! - [`guard`]: the allow-list, the only commands that can be written
 //! - [`pids`]: what the answers mean
+//! - [`bridge`]: the bench bridge, NOT read only (ADR-016 decision 9)
 //!
 //! One-shot like `sctl net`: one JSON object on stdout, exit 0 done, 1
 //! failed (the object says why), 2 usage, 3 refused (the adapter is held
-//! by another run or another program). Nothing listens.
+//! by another run or another program, or the port's voltage is not a
+//! car's). Nothing listens.
 
 pub mod bridge;
 pub mod config;
@@ -20,6 +26,8 @@ mod fake;
 pub mod ftdi;
 pub mod guard;
 pub mod pids;
+pub mod pin;
+pub mod safety;
 pub mod usbfs;
 
 use std::fs::File;
@@ -28,10 +36,11 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use config::AdapterKey;
+use config::{AdapterKey, Link};
 use elm::{Elm, ElmError, Timing};
 use ftdi::{Chip, Ftdi, Transport};
-use guard::{At, Codes, Command};
+use guard::{At, Codes, Command, Protocol};
+use safety::{Bus, Stop, VinAnswer, VinCheck};
 
 pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -52,9 +61,9 @@ pub fn help() -> &'static str {
     "Read a vehicle's OBD-II through an FTDI-based ELM327 USB adapter
 
 Usage:
-  sctl obd probe [OPTIONS]
-  sctl obd read <NAME|PID>... [OPTIONS]
-  sctl obd dtc [OPTIONS]
+  sctl obd probe --link j1962 [OPTIONS]
+  sctl obd read <NAME|PID>... --link j1962 [OPTIONS]
+  sctl obd dtc --link j1962 [OPTIONS]
   sctl obd bridge --connect <HOST:PORT> [--idle-secs N] [OPTIONS]
 
   probe   The adapter's identity, the voltage it reads, the protocol the
@@ -67,18 +76,37 @@ Usage:
   bridge  A transparent bench bridge: dial HOST:PORT and pass bytes both ways
           between it and the adapter (default 115200 baud) until the peer
           closes or nothing passes for --idle-secs (default 1800). NOT read
-          only: whatever the far side sends reaches the car
+          only: every byte the far side sends reaches the adapter and the
+          car, any AT command and any service, clearing codes included, and
+          the person who runs it answers for what the far side sends. It
+          takes no --link, and none of the bus rules below apply to it
 
 Options:
+      --link j1962         The bus the adapter is plugged into, declared by a
+                           person who looked: j1962, a car's OBD-II port
+                           (default: link in the agent's [obd]; there is no
+                           other default, and probe, read and dtc refuse
+                           without one)
       --device <BBB/DDD>   The adapter's usbfs bus and device number (default:
-                           the one supported adapter sysfs lists)
-      --baud <N>           The adapter's speed (default: try 38400, 115200,
-                           then 9600)
+                           the adapter [obd] names, else the one supported
+                           adapter sysfs lists)
+      --baud <N>           The adapter's speed (default: the remembered one,
+                           then 38400, 115200 and 9600)
       --timeout-ms <N>     Deadline of one request of the car (default 5000;
                            the first, while the adapter searches protocols,
                            waits at least 15000)
-      --config <PATH>      The agent's config, for its state directory, where
-                           the lock file is (default: $SCTL_AGENT_CONFIG)
+      --config <PATH>      The agent's config, for its [obd] section and its
+                           state directory, where the lock file and obd.link
+                           are (default: $SCTL_AGENT_CONFIG)
+
+Before anything reaches the car, the bus is identified: the link declared,
+then the voltage at the port read with ATRV, which the adapter answers
+itself. Above 18 V nothing is sent (a 24 V vehicle is not served on j1962),
+nor below 6 V. The protocol the car answered on is remembered in obd.link
+with the adapter's serial string and the VIN: a later run with that adapter
+asks the VIN first and sets the protocol (ATSPn) only when the adapter holds
+another; the protocol search (ATSP0) runs only without one. A CAN ERROR,
+BUS ERROR or BUFFER FULL ends the run.
 
 Read only: the adapter is sent only its own setup and query commands from a
 fixed list, and the car only requests of services 01, 02, 03, 07, 09 and 0A.
@@ -86,11 +114,14 @@ One run at a time holds the adapter, under obd.lock in the agent's state
 directory. A kernel driver bound to the adapter is detached for the run only
 when no process holds its tty, and given back after.
 
-Output: one JSON object. Exit 0 done, 1 failed (`error` says why:
-no_adapter, several_adapters, unsupported_chip, open_failed, claim_failed,
-no_prompt, setup_failed, no_car_answer, config_unreadable, lock_failed),
-2 usage, 3 refused (`refused` is held or tty_held: another run or program
-holds the adapter, and nothing was sent)."
+Output: one JSON object; its errors are codes, never the adapter's text.
+Exit 0 done; 1 failed (`error` says why: no_adapter, several_adapters,
+unsupported_chip, open_failed, claim_failed, no_prompt, setup_failed,
+voltage_unread, no_vehicle_power, no_car_answer, bus_mismatch, vin_changed,
+config_invalid, config_unreadable, lock_failed); 2 usage, link_required
+among it (no --link and no link in [obd]); 3 refused (`refused` is held or
+tty_held, another run or program holds the adapter, or unsupported_vehicle,
+above 18 V; nothing was sent to the car)."
 }
 
 /// What a run does.
@@ -107,6 +138,8 @@ pub enum Verb {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
+    /// `--link`: the bus a person declared (ADR-016 decision 4).
+    pub link: Option<Link>,
     pub device: Option<(u16, u16)>,
     pub baud: Option<u32>,
     pub timeout_ms: Option<u64>,
@@ -145,6 +178,16 @@ pub fn parse(args: &[String]) -> Result<(Verb, Options), String> {
     while let Some(arg) = iter.next() {
         let flag = arg.split('=').next().unwrap_or(arg);
         match flag {
+            "--link" => {
+                let v = value_of(&mut iter, arg, flag)?;
+                options.link = Some(match config::parse_link(&v) {
+                    Ok(link) => link,
+                    Err(config::Off::LinkNotBuilt) => {
+                        return Err("--link j1939 is not built in this release".into());
+                    }
+                    Err(_) => return Err("--link takes j1962".into()),
+                });
+            }
             "--device" => {
                 let v = value_of(&mut iter, arg, flag)?;
                 options.device =
@@ -187,6 +230,9 @@ pub fn parse(args: &[String]) -> Result<(Verb, Options), String> {
             return Err(format!("{} takes no arguments", verb.unwrap_or_default()));
         }
         Some("bridge") if !names.is_empty() => return Err("bridge takes no arguments".into()),
+        Some("bridge") if options.link.is_some() => {
+            return Err("bridge takes no --link: the far side drives the adapter".into());
+        }
         Some("bridge") => Verb::Bridge {
             connect: options
                 .connect
@@ -443,6 +489,26 @@ fn run(verb: &Verb, options: &Options) -> (Value, i32) {
     };
     let dir = PathBuf::from(agent.server.state_dir());
     let section = agent.obd.as_ref();
+    // A declared link, with no default (ADR-016 decision 4): --link, else
+    // the section's. The bridge takes none.
+    let link = options
+        .link
+        .or_else(|| section.and_then(|s| config::link(s).ok()));
+    if link.is_none() && !matches!(verb, Verb::Bridge { .. }) {
+        if let Some(off) = section.and_then(|s| config::link(s).err()) {
+            out.insert(
+                "config".into(),
+                json!({"off": off.reason(), "field": off.field()}),
+            );
+        }
+        out.insert("ok".into(), json!(false));
+        out.insert("error".into(), json!("link_required"));
+        out.insert(
+            "detail".into(),
+            json!("declare the bus: --link j1962, or link in the agent's [obd]; nothing was sent"),
+        );
+        return (Value::Object(out), EXIT_USAGE);
+    }
     // The configured adapter, unless --device names one.
     let key = match (options.device, section) {
         (Some(_), _) | (None, None) => None,
@@ -516,7 +582,17 @@ fn run(verb: &Verb, options: &Options) -> (Value, i32) {
             .map_or(bridge::DEFAULT_IDLE, Duration::from_secs);
         return bridge::run(usb, chip, options.baud, connect, idle, out);
     }
-    session(usb, chip, verb, options.baud, timing, out)
+    let Some(link) = link else {
+        // Refused above, before the lock.
+        return failed(out, "link_required", Value::Null);
+    };
+    let plan = Plan {
+        baud: options.baud,
+        link,
+        state_dir: dir,
+        adapter_serial: adapter.serial.clone(),
+    };
+    session(usb, chip, verb, &plan, timing, out)
 }
 
 /// Find the adapter's speed: the first of `bauds` at which `ATZ` answers as
@@ -566,37 +642,53 @@ fn garbled(what: elm::Garbled) -> Value {
 }
 
 /// The protocol from `ATDPN`: its number, name, whether the interface found
-/// it automatically, and whether it is CAN.
-fn protocol<T: Transport>(elm: &mut Elm<T>) -> (Value, Option<bool>) {
+/// it automatically, and whether it is CAN; and the protocol a pin can hold,
+/// when it is one of 1 to 9.
+fn protocol<T: Transport>(elm: &mut Elm<T>) -> (Value, Option<bool>, Option<Protocol>) {
     match elm.at(At::ProtocolNumber) {
         Ok(lines) => {
             let text = lines.first().map(String::as_str).unwrap_or_default();
-            let (auto, digit) = match text.as_bytes() {
-                [b'A', d] => (true, char::from(*d)),
-                [d] => (false, char::from(*d)),
-                _ => return (garbled(elm::Garbled::UnparsedLine), None),
+            let Some((auto, digit)) = pids::dpn(text) else {
+                return (garbled(elm::Garbled::UnparsedLine), None, None);
             };
             match pids::protocol(digit) {
                 Some((name, can)) => (
                     json!({"number": digit.to_string(), "name": name, "automatic": auto}),
                     Some(can),
+                    Protocol::from_digit(digit),
                 ),
-                None => (garbled(elm::Garbled::UnparsedLine), None),
+                None => (garbled(elm::Garbled::UnparsedLine), None, None),
             }
         }
-        Err(e) => (error_json(&e), None),
+        Err(e) => (error_json(&e), None, None),
+    }
+}
+
+/// How a run ended before it was done.
+#[derive(Debug)]
+enum Ended {
+    /// Exit 1: `error` and its detail.
+    Failed(&'static str, Value),
+    /// Exit 3: `refused` and its detail; nothing was sent to the car.
+    Refused(&'static str, Value),
+}
+
+impl From<Stop> for Ended {
+    fn from(stop: Stop) -> Self {
+        Ended::Failed(stop.code(), error_json(stop.error()))
     }
 }
 
 /// The mode 01 PIDs the car offers, every ECU's together, following the
-/// bitmaps while each says the next exists.
-fn supported<T: Transport>(elm: &mut Elm<T>) -> Result<Vec<u8>, ElmError> {
+/// bitmaps while each says the next exists. The first request failing is
+/// `no_car_answer`; a bus error ends the run.
+fn supported<T: Transport>(bus: &mut Bus<'_, T>) -> Result<Vec<u8>, Ended> {
     let mut all = Vec::new();
     let mut base = 0x00u8;
     loop {
-        let messages = match elm.request(&Command::current(base)) {
+        let messages = match bus.request(&Command::current(base))? {
             Ok(m) => m,
-            Err(e) if base == 0 => return Err(e),
+            Err(e) if base == 0 => return Err(Ended::Failed("no_car_answer", error_json(&e))),
             Err(_) => break,
         };
         let mut found = Vec::new();
@@ -607,7 +699,10 @@ fn supported<T: Transport>(elm: &mut Elm<T>) -> Result<Vec<u8>, ElmError> {
         }
         if base == 0 && found.is_empty() {
             // An answer, with no bitmap for 0100 in it.
-            return Err(ElmError::Garbled(elm::Garbled::OtherAnswer));
+            return Err(Ended::Failed(
+                "no_car_answer",
+                garbled(elm::Garbled::OtherAnswer),
+            ));
         }
         all.extend_from_slice(&found);
         let next = base.checked_add(0x20);
@@ -625,8 +720,8 @@ fn hex_list(pids: &[u8]) -> Value {
     json!(pids.iter().map(|p| format!("{p:02X}")).collect::<Vec<_>>())
 }
 
-/// One mode 01 value, decoded, or why not.
-fn read_one<T: Transport>(elm: &mut Elm<T>, pid: u8, offered: &[u8]) -> Value {
+/// One mode 01 value, decoded, or why not; a bus error ends the run.
+fn read_one<T: Transport>(bus: &mut Bus<'_, T>, pid: u8, offered: &[u8]) -> Result<Value, Stop> {
     let named = pids::by_pid(pid);
     let mut v = json!({"pid": format!("{pid:02X}")});
     if let Some(p) = named {
@@ -635,9 +730,9 @@ fn read_one<T: Transport>(elm: &mut Elm<T>, pid: u8, offered: &[u8]) -> Value {
     if !offered.contains(&pid) && pid != 0 {
         v["ok"] = json!(false);
         v["error"] = json!("not_supported");
-        return v;
+        return Ok(v);
     }
-    let messages = match elm.request(&Command::current(pid)) {
+    let messages = match bus.request(&Command::current(pid))? {
         Ok(m) => m,
         Err(e) => {
             v["ok"] = json!(false);
@@ -646,7 +741,7 @@ fn read_one<T: Transport>(elm: &mut Elm<T>, pid: u8, offered: &[u8]) -> Value {
                     v[k] = val;
                 }
             }
-            return v;
+            return Ok(v);
         }
     };
     let Some(data) = messages
@@ -657,7 +752,7 @@ fn read_one<T: Transport>(elm: &mut Elm<T>, pid: u8, offered: &[u8]) -> Value {
         v["ok"] = json!(false);
         v["error"] = json!("garbled");
         v["detail"] = json!(elm::Garbled::OtherAnswer.code());
-        return v;
+        return Ok(v);
     };
     v["raw"] = json!(pids::hex(data));
     match pids::decode(pid, data) {
@@ -679,13 +774,17 @@ fn read_one<T: Transport>(elm: &mut Elm<T>, pid: u8, offered: &[u8]) -> Value {
             v["ok"] = json!(true);
         }
     }
-    v
+    Ok(v)
 }
 
-/// The codes of one service, every ECU's.
-fn codes<T: Transport>(elm: &mut Elm<T>, which: Codes, can: Option<bool>) -> Value {
+/// The codes of one service, every ECU's; a bus error ends the run.
+fn codes<T: Transport>(
+    bus: &mut Bus<'_, T>,
+    which: Codes,
+    can: Option<bool>,
+) -> Result<Value, Stop> {
     let reply = which.service() + 0x40;
-    match elm.request(&Command::codes(which)) {
+    Ok(match bus.request(&Command::codes(which))? {
         Ok(messages) => {
             let mut list = Vec::new();
             for m in messages.iter().filter(|m| m.first() == Some(&reply)) {
@@ -702,36 +801,86 @@ fn codes<T: Transport>(elm: &mut Elm<T>, which: Codes, can: Option<bool>) -> Val
             json!({"codes": list})
         }
         Err(e) => error_json(&e),
+    })
+}
+
+/// The VIN as `probe` answers it.
+fn vin_json(answer: &VinAnswer) -> Value {
+    match answer {
+        Ok(Ok(vin)) => json!(vin),
+        Ok(Err(e)) => json!({"error": e.code()}),
+        Err(e) => error_json(e),
     }
 }
 
-/// Everything after the adapter is claimed: find its speed, set it up, and
-/// do `verb`. The transport is the usbfs device, or a fake in tests.
+/// What a session needs beyond the adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// `--baud`: the one speed tried. Without it, the pin's speed first.
+    pub baud: Option<u32>,
+    /// The declared link (ADR-016 decision 4).
+    pub link: Link,
+    /// The agent's state directory, where `obd.link` is.
+    pub state_dir: PathBuf,
+    /// The adapter's serial string, which a pin must name.
+    pub adapter_serial: Option<String>,
+}
+
+/// The speeds to try: `--baud` alone, else the pin's first, then the rest.
+fn speeds(baud: Option<u32>, pinned: Option<u32>) -> Vec<u32> {
+    if let Some(baud) = baud {
+        return vec![baud];
+    }
+    let mut out: Vec<u32> = pinned.into_iter().collect();
+    out.extend(BAUDS.iter().filter(|b| Some(**b) != pinned));
+    out
+}
+
+/// Everything after the adapter is claimed: find its speed, set it up,
+/// identify the bus, and do `verb`. The transport is the usbfs device, or
+/// a fake in tests.
 pub fn session<T: Transport>(
     transport: T,
     chip: Chip,
     verb: &Verb,
-    baud: Option<u32>,
+    plan: &Plan,
     timing: Timing,
     mut out: Map<String, Value>,
 ) -> (Value, i32) {
     let mut elm = Elm::new(Ftdi::new(transport, chip), timing);
-    let first = baud.unwrap_or(BAUDS[0]);
-    if let Err(e) = elm.ftdi().configure(first) {
-        return failed(out, "transport", e.to_string());
+    match drive(&mut elm, verb, plan, &mut out) {
+        Ok(()) => {
+            out.insert("ok".into(), json!(true));
+            (Value::Object(out), 0)
+        }
+        Err(Ended::Failed(code, detail)) => failed(out, code, detail),
+        Err(Ended::Refused(code, detail)) => refused(out, code, detail),
     }
-    let bauds: Vec<u32> = baud.map_or_else(|| BAUDS.to_vec(), |b| vec![b]);
-    let (baud, identity) = match connect(&mut elm, &bauds, &mut out) {
+}
+
+fn drive<T: Transport>(
+    elm: &mut Elm<T>,
+    verb: &Verb,
+    plan: &Plan,
+    out: &mut Map<String, Value>,
+) -> Result<(), Ended> {
+    let pin = pin::read(&plan.state_dir);
+    let mine = safety::usable_pin(pin.as_ref(), plan.adapter_serial.as_deref()).cloned();
+    let bauds = speeds(plan.baud, mine.as_ref().map(|p| p.baud));
+    elm.ftdi()
+        .configure(bauds[0])
+        .map_err(|e| Ended::Failed("transport", json!(e.to_string())))?;
+    let (baud, identity) = match connect(elm, &bauds, out) {
         Ok(pair) => pair,
-        Err(ElmError::Transport(e)) => return failed(out, "transport", e),
-        Err(_) => return failed(out, "no_prompt", Value::Null),
+        Err(ElmError::Transport(e)) => return Err(Ended::Failed("transport", json!(e))),
+        Err(_) => return Err(Ended::Failed("no_prompt", Value::Null)),
     };
     out.insert("baud".into(), json!(baud));
     if let Err((at, e)) = elm.setup() {
         out.insert("interface".into(), json!({"id": identity}));
         let mut detail = error_json(&e);
         detail["at"] = json!(at.text());
-        return failed(out, "setup_failed", detail);
+        return Err(Ended::Failed("setup_failed", detail));
     }
     let mut interface = json!({"id": identity});
     if *verb == Verb::Probe {
@@ -744,61 +893,137 @@ pub fn session<T: Transport>(
             Ok(lines) => json!(lines.join(" ")),
             Err(_) => Value::Null,
         };
-        out.insert(
-            "voltage".into(),
-            match elm.at(At::Voltage) {
-                Ok(lines) => {
-                    let text = lines.first().cloned().unwrap_or_default();
-                    match text.trim_end_matches(['V', 'v']).trim().parse::<f64>() {
-                        Ok(v) => json!({"value": v, "unit": "V"}),
-                        Err(_) => garbled(elm::Garbled::UnparsedLine),
-                    }
-                }
-                Err(e) => error_json(&e),
-            },
-        );
     }
     out.insert("interface".into(), interface);
+    out.insert("link".into(), json!(plan.link.name()));
 
-    // The first request: the interface searches the protocols for it.
-    let offered = match supported(&mut elm) {
-        Ok(p) => p,
-        Err(e) => return failed(out, "no_car_answer", error_json(&e)),
-    };
-    let (protocol, can) = protocol(&mut elm);
+    // Before any request, the bus is identified (ADR-016 decision 5).
+    let identified =
+        match safety::identify(elm, plan.link, pin.as_ref(), plan.adapter_serial.as_deref()) {
+            Ok(identified) => identified,
+            Err(safety::Refused::UnsupportedVehicle { volts }) => {
+                out.insert("voltage".into(), safety::volts_json(volts));
+                return Err(Ended::Refused(
+                    "unsupported_vehicle",
+                    json!("above 18 V: a vehicle this link does not serve; nothing was sent to it"),
+                ));
+            }
+            Err(safety::Refused::NoVehiclePower { volts }) => {
+                out.insert("voltage".into(), safety::volts_json(volts));
+                return Err(Ended::Failed(
+                    "no_vehicle_power",
+                    json!("below 6 V: no vehicle powers the port; nothing was sent to it"),
+                ));
+            }
+            Err(safety::Refused::VoltageUnread(e)) => {
+                return Err(Ended::Failed("voltage_unread", error_json(&e)));
+            }
+            Err(safety::Refused::Setup(at, e)) => {
+                let mut detail = error_json(&e);
+                detail["at"] = json!(at.text());
+                return Err(Ended::Failed("setup_failed", detail));
+            }
+        };
+    out.insert("voltage".into(), safety::volts_json(identified.volts));
+    out.insert("pinned".into(), json!(identified.pinned));
+    if let Some(set) = identified.set {
+        out.insert("protocol_set".into(), json!(set.number().to_string()));
+    }
+
+    let mut bus = Bus::new(elm);
+    // A pinned run's first request is the VIN: another vehicle drops the
+    // pin and ends the run before any other request.
+    let mut vin = None;
+    if let (true, Some(mine)) = (identified.pinned, mine.as_ref()) {
+        let answer = bus.vin()?;
+        match safety::check_vin(mine.vin.as_deref(), &answer) {
+            VinCheck::Same => {}
+            VinCheck::Changed => {
+                let removed = pin::remove(&plan.state_dir).is_ok();
+                out.insert(
+                    "pin".into(),
+                    json!(if removed { "removed" } else { "remove_failed" }),
+                );
+                return Err(Ended::Failed(
+                    "vin_changed",
+                    json!("another vehicle answered than the one pinned with this adapter; nothing more was sent"),
+                ));
+            }
+            VinCheck::Unread => {
+                let detail = match &answer {
+                    Err(e) => error_json(e),
+                    Ok(_) => Value::Null,
+                };
+                return Err(Ended::Failed("no_car_answer", detail));
+            }
+        }
+        vin = Some(answer);
+    }
+
+    // The first request of an unpinned run: the interface searches for it.
+    let offered = supported(&mut bus)?;
+    let (protocol, can, number) = protocol(bus.elm);
     out.insert("protocol".into(), protocol);
+    let vin = match vin {
+        Some(answer) => answer,
+        None => bus.vin()?,
+    };
+
+    // The pin: written only when a field changes.
+    let before = pin.as_ref();
+    let next = match &mine {
+        Some(mine) if identified.pinned => Some(pin::Pin {
+            baud,
+            ..mine.clone()
+        }),
+        _ => number
+            .zip(safety::vin_to_pin(&vin))
+            .map(|(protocol, vin)| pin::Pin::new(baud, protocol, plan.adapter_serial.clone(), vin)),
+    };
+    let pin_state = match next {
+        None => "not_written",
+        Some(next) => match pin::store(&plan.state_dir, before, &next) {
+            Ok(false) => "used",
+            Ok(true) if identified.pinned => "updated",
+            Ok(true) => "written",
+            Err(_) => "write_failed",
+        },
+    };
+    out.insert("pin".into(), json!(pin_state));
+
     match verb {
         Verb::Probe => {
             out.insert("supported".into(), hex_list(&offered));
-            match elm.request(&Command::vin()).map(|m| pids::vin(&m)) {
-                Ok(Ok(vin)) => {
-                    out.insert("vin".into(), json!(vin));
-                }
-                Ok(Err(e)) => {
-                    out.insert("vin".into(), json!({"error": e.code()}));
-                }
-                Err(e) => {
-                    out.insert("vin".into(), error_json(&e));
-                }
-            }
+            out.insert("vin".into(), vin_json(&vin));
         }
         Verb::Read(list) => {
-            let values: Vec<Value> = list
-                .iter()
-                .map(|pid| read_one(&mut elm, *pid, &offered))
-                .collect();
+            let mut values = Vec::new();
+            for pid in list {
+                match read_one(&mut bus, *pid, &offered) {
+                    Ok(value) => values.push(value),
+                    Err(stop) => {
+                        out.insert("values".into(), json!(values));
+                        return Err(stop.into());
+                    }
+                }
+            }
             out.insert("values".into(), json!(values));
         }
         Verb::Dtc => {
             for which in Codes::ALL {
-                out.insert(which.name().into(), codes(&mut elm, which, can));
+                let answer = codes(&mut bus, which, can)?;
+                out.insert(which.name().into(), answer);
             }
         }
         // `run` hands a bridge to `bridge::run` before a session starts.
-        Verb::Bridge { .. } => return failed(out, "usage", "bridge runs without a session"),
+        Verb::Bridge { .. } => {
+            return Err(Ended::Failed(
+                "usage",
+                json!("bridge runs without a session"),
+            ))
+        }
     }
-    out.insert("ok".into(), json!(true));
-    (Value::Object(out), 0)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -859,12 +1084,85 @@ mod tests {
         }
     }
 
+    /// The adapter's serial string in the tests: made up.
+    const SERIAL: &str = "FAKE0001";
+    const VIN: &str = "0FTEST0VEH0000001";
+
+    /// A state directory of the test's own, where the pin is; removed when
+    /// it drops.
+    struct Bench(PathBuf);
+
+    impl Bench {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("sctl-obd-bench-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn plan(&self, baud: Option<u32>) -> Plan {
+            Plan {
+                baud,
+                link: Link::J1962,
+                state_dir: self.0.clone(),
+                adapter_serial: Some(SERIAL.into()),
+            }
+        }
+
+        fn pin(&self) -> Option<pin::Pin> {
+            pin::read(&self.0)
+        }
+
+        fn pin_with(&self, protocol: Protocol, baud: u32, serial: &str, vin: Option<&str>) {
+            let pin = pin::Pin::new(baud, protocol, Some(serial.into()), vin.map(Into::into));
+            assert!(pin::store(&self.0, None, &pin).unwrap());
+        }
+
+        fn run(
+            &self,
+            adapter: FakeAdapter,
+            verb: &Verb,
+            baud: Option<u32>,
+        ) -> (Value, i32, Vec<String>) {
+            let seen = adapter.seen();
+            let (v, code) = session(adapter, FT_X, verb, &self.plan(baud), fast(), Map::new());
+            let seen = seen.lock().unwrap();
+            every_line_allowed(&seen);
+            (v, code, seen.lines.clone())
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn run_fake(adapter: FakeAdapter, verb: &Verb, baud: Option<u32>) -> (Value, i32, Vec<String>) {
-        let seen = adapter.seen();
-        let (v, code) = session(adapter, FT_X, verb, baud, fast(), Map::new());
-        let seen = seen.lock().unwrap();
-        every_line_allowed(&seen);
-        (v, code, seen.lines.clone())
+        Bench::new().run(adapter, verb, baud)
+    }
+
+    /// The requests of the vehicle among the lines the adapter took.
+    fn requests(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| !l.starts_with("AT") && *l != FLUSH)
+            .collect()
+    }
+
+    fn count(lines: &[String], line: &str) -> usize {
+        lines.iter().filter(|l| *l == line).count()
+    }
+
+    fn position(lines: &[String], line: &str) -> usize {
+        lines
+            .iter()
+            .position(|l| l == line)
+            .unwrap_or_else(|| panic!("no {line} in {lines:?}"))
     }
 
     #[test]
@@ -883,16 +1181,28 @@ mod tests {
             v["protocol"],
             json!({"number": "6", "name": "ISO 15765-4 CAN (11 bit, 500 kbaud)", "automatic": true})
         );
-        assert_eq!(v["vin"], json!("0FTEST0VEH0000001"));
+        assert_eq!(v["vin"], json!(VIN));
+        assert_eq!(v["link"], json!("j1962"));
+        assert_eq!(v["pinned"], json!(false));
+        assert_eq!(v["pin"], json!("written"));
         let supported: Vec<String> = serde_json::from_value(v["supported"].clone()).unwrap();
         for pid in ["0C", "0D", "20", "21", "2F", "40", "42"] {
             assert!(supported.contains(&pid.to_string()), "{pid}");
         }
         assert!(!supported.contains(&"A6".to_string()));
+        // The adapter's setup, its identity, then the voltage, then the
+        // search, once, and only then the first request.
         assert_eq!(
-            lines[..8],
-            [FLUSH, "ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0", "ATI"]
+            lines[..11],
+            [
+                FLUSH, "ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATI", "AT@1", "ATRV", "ATSP0",
+                "0100"
+            ]
         );
+        assert_eq!(count(&lines, "ATSP0"), 1);
+        // The VIN is asked once, after the protocol is known.
+        assert_eq!(count(&lines, "0902"), 1);
+        assert!(position(&lines, "ATDPN") < position(&lines, "0902"));
         // The bitmaps are followed only while each says the next exists.
         assert!(lines.contains(&"0140".to_string()));
         assert!(!lines.contains(&"0160".to_string()));
@@ -975,8 +1285,11 @@ mod tests {
         assert_eq!(get("odometer")["error"], json!("not_supported"));
         // A PID the car does not offer is never asked.
         assert!(!lines.contains(&"01A6".to_string()));
-        // Probe-only reads are not made.
-        assert!(!lines.contains(&"0902".to_string()));
+        // Probe-only reads are not made; the VIN is asked once, for the pin.
+        assert!(!lines.contains(&"ATI".to_string()));
+        assert_eq!(count(&lines, "0902"), 1);
+        assert!(v.get("vin").is_none());
+        assert_eq!(v["pin"], json!("written"));
     }
 
     #[test]
@@ -1068,20 +1381,24 @@ mod tests {
 
     #[test]
     fn a_car_that_does_not_answer_is_no_car_answer() {
+        let bench = Bench::new();
         let car = can_car(38_400).answer("0100", &["SEARCHING...\rUNABLE TO CONNECT"]);
-        let (v, code, _) = run_fake(car, &Verb::Probe, None);
+        let (v, code, lines) = bench.run(car, &Verb::Probe, None);
         assert_eq!(code, 1);
         assert_eq!(v["error"], json!("no_car_answer"));
         assert_eq!(v["detail"], json!({"error": "unable_to_connect"}));
         // What was read before is still there.
         assert_eq!(v["voltage"]["value"], json!(12.6));
+        assert_eq!(requests(&lines), ["0100"]);
+        assert_eq!(bench.pin(), None);
     }
 
     #[test]
     fn the_fake_saw_the_ftdi_set_up() {
         let car = can_car(38_400);
         let seen = car.seen();
-        let _ = session(car, FT_X, &Verb::Dtc, None, fast(), Map::new());
+        let bench = Bench::new();
+        let _ = session(car, FT_X, &Verb::Dtc, &bench.plan(None), fast(), Map::new());
         let vendor = &seen.lock().unwrap().vendor;
         // Reset, DTR/RTS, no flow control, 8N1, latency 16 ms, baud 38400
         // (0xC04E), purge RX and TX, all on port A.
@@ -1098,6 +1415,335 @@ mod tests {
                 (0, 2, 1)
             ]
         );
+    }
+
+    /// Above 18 V (a 24 V vehicle on a j1962 link): refused, exit 3, and
+    /// nothing reaches the vehicle, not even the search.
+    #[test]
+    fn above_18_v_nothing_is_sent() {
+        let bench = Bench::new();
+        let car = can_car(38_400).answer("ATRV", &["24.4V"]);
+        let (v, code, lines) = bench.run(car, &Verb::Probe, None);
+        assert_eq!(code, EXIT_REFUSED, "{v}");
+        assert_eq!(v["refused"], json!("unsupported_vehicle"));
+        assert_eq!(v["voltage"], json!({"value": 24.4, "unit": "V"}));
+        assert_eq!(lines.last().map(String::as_str), Some("ATRV"));
+        assert!(requests(&lines).is_empty(), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("ATSP")), "{lines:?}");
+        assert_eq!(bench.pin(), None);
+    }
+
+    /// Below 6 V: no_vehicle_power, exit 1, nothing sent to the vehicle.
+    /// A voltage the agent cannot read is refused the same way.
+    #[test]
+    fn below_6_v_or_no_voltage_nothing_is_sent() {
+        for (answer, error) in [
+            ("3.1V", "no_vehicle_power"),
+            ("5.99V", "no_vehicle_power"),
+            ("12,6V", "voltage_unread"),
+            ("NaN", "voltage_unread"),
+            ("?", "voltage_unread"),
+        ] {
+            let car = can_car(38_400).answer("ATRV", &[answer]);
+            let (v, code, lines) = run_fake(car, &Verb::Dtc, None);
+            assert_eq!(code, EXIT_FAILED, "{answer}: {v}");
+            assert_eq!(v["error"], json!(error), "{answer}");
+            assert_eq!(lines.last().map(String::as_str), Some("ATRV"), "{answer}");
+            assert!(requests(&lines).is_empty(), "{answer}: {lines:?}");
+        }
+        // 6 V and 18 V themselves are served.
+        for answer in ["6.0V", "18.0V"] {
+            let car = can_car(38_400).answer("ATRV", &[answer]);
+            let (v, code, _) = run_fake(car, &Verb::Dtc, None);
+            assert_eq!(code, 0, "{answer}: {v}");
+        }
+    }
+
+    /// A pin names its adapter and protocol: the second run sends no ATSPn
+    /// when ATDPN reads the pin, and no search; its first request is the
+    /// VIN.
+    #[test]
+    fn a_second_run_uses_the_pin_and_sends_no_atsp() {
+        let bench = Bench::new();
+        let (v, code, _) = bench.run(can_car(38_400), &Verb::Dtc, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(
+            bench.pin(),
+            Some(pin::Pin::new(
+                38_400,
+                Protocol::P6,
+                Some(SERIAL.into()),
+                Some(VIN.into())
+            ))
+        );
+        // The adapter kept the protocol: ATDPN reads 6, set by hand.
+        let car = can_car(38_400).answer("ATDPN", &["6"]);
+        let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["pinned"], json!(true));
+        assert_eq!(v["pin"], json!("used"));
+        assert!(!lines.iter().any(|l| l.starts_with("ATSP")), "{lines:?}");
+        assert_eq!(requests(&lines)[0], "0902");
+        assert_eq!(count(&lines, "0902"), 1);
+        assert!(position(&lines, "ATRV") < position(&lines, "ATDPN"));
+    }
+
+    /// ATSPn only when ATDPN reads another protocol than the pin, 7 and 9
+    /// included; an automatic one (A6) is another, since it would search.
+    #[test]
+    fn atspn_only_when_the_adapter_reads_another_protocol() {
+        for (pinned, dpn, sent) in [
+            (Protocol::P6, "A6", "ATSP6"),
+            (Protocol::P7, "6", "ATSP7"),
+            (Protocol::P9, "A0", "ATSP9"),
+        ] {
+            let bench = Bench::new();
+            bench.pin_with(pinned, 38_400, SERIAL, Some(VIN));
+            let after = pinned.number().to_string();
+            let car = can_car(38_400).answer("ATDPN", &[dpn, &after]);
+            let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+            assert_eq!(code, 0, "{sent}: {v}");
+            assert_eq!(count(&lines, sent), 1, "{lines:?}");
+            assert_eq!(count(&lines, "ATSP0"), 0, "{lines:?}");
+            assert!(position(&lines, sent) < position(&lines, "0902"));
+            assert_eq!(requests(&lines)[0], "0902");
+            assert_eq!(v["protocol_set"], json!(after));
+            assert_eq!(v["protocol"]["number"], json!(after));
+            // The pin is unchanged, so not written.
+            assert_eq!(v["pin"], json!("used"));
+        }
+    }
+
+    /// ATSP0 only without a usable pin: none, one that does not parse (one
+    /// ATSP0, after the voltage), or another adapter's.
+    #[test]
+    fn the_search_runs_once_and_only_without_a_pin() {
+        let unparsable = Bench::new();
+        std::fs::write(unparsable.0.join(pin::FILE), "{\"v\": 1, \"baud\": ").unwrap();
+        let other = Bench::new();
+        other.pin_with(Protocol::P6, 38_400, "FAKE0002", Some(VIN));
+        for bench in [Bench::new(), unparsable, other] {
+            let (v, code, lines) = bench.run(can_car(38_400), &Verb::Dtc, None);
+            assert_eq!(code, 0, "{v}");
+            assert_eq!(v["pinned"], json!(false));
+            assert_eq!(count(&lines, "ATSP0"), 1, "{lines:?}");
+            assert!(position(&lines, "ATRV") < position(&lines, "ATSP0"));
+            assert!(position(&lines, "ATSP0") < position(&lines, "0100"));
+            assert_eq!(requests(&lines)[0], "0100");
+            assert_eq!(v["pin"], json!("written"));
+            assert_eq!(bench.pin().unwrap().adapter_serial.as_deref(), Some(SERIAL));
+        }
+    }
+
+    /// A pinned run whose VIN differs drops the pin and ends `vin_changed`:
+    /// the VIN was the only request.
+    #[test]
+    fn another_vin_drops_the_pin_and_ends_the_run() {
+        let bench = Bench::new();
+        bench.pin_with(Protocol::P6, 38_400, SERIAL, Some("0FTEST0VEH0000002"));
+        let car = can_car(38_400).answer("ATDPN", &["6"]);
+        let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+        assert_eq!(code, EXIT_FAILED, "{v}");
+        assert_eq!(v["error"], json!("vin_changed"));
+        assert_eq!(v["pin"], json!("removed"));
+        assert_eq!(requests(&lines), ["0902"]);
+        assert!(!bench.0.join(pin::FILE).exists());
+        assert!(!v.to_string().contains("0FTEST"), "{v}");
+    }
+
+    /// A vehicle that does not offer 0902 pins with no VIN, and matches only
+    /// a pin with none.
+    #[test]
+    fn a_vehicle_with_no_vin_pins_with_none() {
+        let bench = Bench::new();
+        let car = can_car(38_400).answer("0902", &["NO DATA"]);
+        let (v, code, _) = bench.run(car, &Verb::Probe, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["vin"], json!({"error": "no_data"}));
+        assert_eq!(bench.pin().unwrap().vin, None);
+
+        let car = can_car(38_400)
+            .answer("ATDPN", &["6"])
+            .answer("0902", &["NO DATA"]);
+        let (v, code, _) = bench.run(car, &Verb::Dtc, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["pinned"], json!(true));
+
+        // The same pin, and a vehicle that answers a VIN: another vehicle.
+        let car = can_car(38_400).answer("ATDPN", &["6"]);
+        let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+        assert_eq!(code, EXIT_FAILED, "{v}");
+        assert_eq!(v["error"], json!("vin_changed"));
+        assert_eq!(requests(&lines), ["0902"]);
+    }
+
+    /// The pin's speed is tried first, and a speed that changed is written.
+    #[test]
+    fn the_pinned_speed_is_tried_first_and_kept_current() {
+        let bench = Bench::new();
+        bench.pin_with(Protocol::P6, 115_200, SERIAL, Some(VIN));
+        let car = can_car(115_200).answer("ATDPN", &["6"]);
+        let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(lines[..3], [FLUSH, "ATZ", "ATE0"]);
+        assert_eq!(v["pin"], json!("used"));
+
+        bench.pin_with(Protocol::P6, 9600, SERIAL, Some(VIN));
+        let car = can_car(38_400).answer("ATDPN", &["6"]);
+        let (v, code, _) = bench.run(car, &Verb::Dtc, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["pin"], json!("updated"));
+        assert_eq!(bench.pin().unwrap().baud, 38_400);
+    }
+
+    /// A bus error after the vehicle answered in the run is `bus_mismatch`
+    /// and ends it: no request after it. The pin is not dropped.
+    #[test]
+    fn a_bus_error_after_an_answer_is_bus_mismatch() {
+        for word in ["CAN ERROR", "BUS ERROR", "BUFFER FULL"] {
+            let car = can_car(38_400).answer("0120", &[word]);
+            let (v, code, lines) = run_fake(car, &Verb::Dtc, None);
+            assert_eq!(code, EXIT_FAILED, "{word}: {v}");
+            assert_eq!(v["error"], json!("bus_mismatch"), "{word}");
+            assert_eq!(requests(&lines), ["0100", "0120"], "{word}");
+
+            let bench = Bench::new();
+            bench.pin_with(Protocol::P6, 38_400, SERIAL, Some(VIN));
+            let car = can_car(38_400)
+                .answer("ATDPN", &["6"])
+                .answer("07", &[word]);
+            let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+            assert_eq!(code, EXIT_FAILED, "{word}: {v}");
+            assert_eq!(v["error"], json!("bus_mismatch"), "{word}");
+            assert_eq!(requests(&lines).last(), Some(&"07"), "{word}");
+            assert_eq!(v["stored"], json!({"codes": ["P0133", "P0301"]}));
+            assert!(v.get("permanent").is_none());
+            assert!(bench.pin().is_some(), "{word}: the pin was dropped");
+
+            let car = can_car(38_400).answer("010C", &[word]);
+            let (v, code, lines) = run_fake(car, &Verb::Read(vec![0x0D, 0x0C, 0x05]), None);
+            assert_eq!(code, EXIT_FAILED, "{word}: {v}");
+            assert_eq!(v["error"], json!("bus_mismatch"));
+            assert_eq!(requests(&lines).last(), Some(&"010C"), "{word}");
+            assert_eq!(v["values"][0]["value"], json!(50.0));
+        }
+    }
+
+    /// A bus error as the run's first answer is `no_car_answer`, as a
+    /// sleeping car's bus may answer; it ends the run, and keeps the pin.
+    #[test]
+    fn a_bus_error_as_the_first_answer_is_no_car_answer() {
+        let car = can_car(38_400).answer("0100", &["CAN ERROR"]);
+        let (v, code, lines) = run_fake(car, &Verb::Dtc, None);
+        assert_eq!(code, EXIT_FAILED, "{v}");
+        assert_eq!(v["error"], json!("no_car_answer"));
+        assert_eq!(v["detail"], json!({"error": "can_error"}));
+        assert_eq!(requests(&lines), ["0100"]);
+
+        let bench = Bench::new();
+        bench.pin_with(Protocol::P6, 38_400, SERIAL, Some(VIN));
+        for answer in ["CAN ERROR", "NO DATA", "UNABLE TO CONNECT"] {
+            let car = can_car(38_400)
+                .answer("ATDPN", &["6"])
+                .answer("0902", &[answer]);
+            let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+            assert_eq!(code, EXIT_FAILED, "{answer}: {v}");
+            assert_eq!(v["error"], json!("no_car_answer"), "{answer}");
+            assert_eq!(requests(&lines), ["0902"], "{answer}");
+            assert!(bench.pin().is_some(), "{answer}: the pin was dropped");
+        }
+    }
+
+    /// Without --link or a link in [obd]: exit 2, link_required, before the
+    /// lock, the scan or the adapter. The section's own reason is named.
+    #[test]
+    fn no_link_is_exit_2_before_anything() {
+        let dir = std::env::temp_dir().join(format!("sctl-obd-nolink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state");
+        for (section, off) in [
+            ("", None),
+            (
+                "[obd]\n",
+                Some(json!({"off": "config_invalid", "field": "link"})),
+            ),
+            (
+                "[obd]\nlink = \"j1939\"\n",
+                Some(json!({"off": "link_not_built", "field": null})),
+            ),
+        ] {
+            let config = dir.join("sctl.toml");
+            std::fs::write(
+                &config,
+                format!("[server]\nstate_dir = \"{}\"\n{section}", state.display()),
+            )
+            .unwrap();
+            let options = Options {
+                config: Some(config.display().to_string()),
+                ..Options::default()
+            };
+            for verb in [Verb::Probe, Verb::Read(vec![0x0D]), Verb::Dtc] {
+                let (v, code) = run(&verb, &options);
+                assert_eq!(code, EXIT_USAGE, "{section}: {v}");
+                assert_eq!(v["error"], json!("link_required"));
+                assert_eq!(v.get("config").cloned(), off, "{section}");
+                assert!(!state.join(LOCK_FILE).exists(), "the lock was taken");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The bridge takes the lock as every run does: a held lock refuses it,
+    /// and it needs no link.
+    #[test]
+    fn a_held_lock_refuses_a_bridge() {
+        let dir = std::env::temp_dir().join(format!("sctl-obd-bridge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state");
+        let config = dir.join("sctl.toml");
+        std::fs::write(
+            &config,
+            format!("[server]\nstate_dir = \"{}\"\n", state.display()),
+        )
+        .unwrap();
+        let held = lock(&state).unwrap();
+        let options = Options {
+            config: Some(config.display().to_string()),
+            ..Options::default()
+        };
+        let bridge = Verb::Bridge {
+            connect: "127.0.0.1:9".into(),
+        };
+        let (v, code) = run(&bridge, &options);
+        assert_eq!(code, EXIT_REFUSED, "{v}");
+        assert_eq!(v["refused"], json!("held"));
+        drop(held);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_link() {
+        let (verb, options) = parse(&args(&["dtc", "--link", "j1962"])).unwrap();
+        assert_eq!((verb, options.link), (Verb::Dtc, Some(Link::J1962)));
+        assert_eq!(
+            parse(&args(&["probe", "--link=j1962"])).unwrap().1.link,
+            Some(Link::J1962)
+        );
+        assert_eq!(parse(&args(&["probe"])).unwrap().1.link, None);
+        for bad in [
+            &["probe", "--link", "j1939"][..],
+            &["probe", "--link", "auto"],
+            &["probe", "--link", "J1962"],
+            &["probe", "--link"],
+            &["bridge", "--connect", "h:1", "--link", "j1962"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+        assert!(parse(&args(&["probe", "--link", "j1939"]))
+            .unwrap_err()
+            .contains("not built"));
     }
 
     #[test]

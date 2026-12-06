@@ -437,16 +437,11 @@ impl<T: Transport> Elm<T> {
         Ok(identity(&lines))
     }
 
-    /// Echo, linefeeds, spaces and headers off, protocol automatic; the
-    /// command that failed, and why.
+    /// Echo, linefeeds, spaces and headers off; the command that failed,
+    /// and why. The protocol is not set here: `safety::identify` chooses it
+    /// once the bus is identified (ADR-016 decision 5).
     pub fn setup(&mut self) -> Result<(), (At, ElmError)> {
-        for at in [
-            At::EchoOff,
-            At::LinefeedsOff,
-            At::SpacesOff,
-            At::HeadersOff,
-            At::ProtocolAuto,
-        ] {
+        for at in [At::EchoOff, At::LinefeedsOff, At::SpacesOff, At::HeadersOff] {
             let lines = self.at(at).map_err(|e| (at, e))?;
             if !lines.iter().any(|l| l.eq_ignore_ascii_case("OK")) {
                 return Err((at, ElmError::Garbled(Garbled::OtherAnswer)));

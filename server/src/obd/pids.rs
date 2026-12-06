@@ -286,14 +286,29 @@ pub fn vin(messages: &[Vec<u8>]) -> Result<String, VinError> {
         parts.iter().flat_map(|m| m[3..].iter().copied()).collect()
     };
     let text: Vec<u8> = bytes.into_iter().skip_while(|b| *b == 0).collect();
-    let valid = text.len() == 17
-        && text
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b.is_ascii_uppercase() && !b"IOQ".contains(b)));
-    if valid {
+    if is_vin(&text) {
         Ok(String::from_utf8_lossy(&text).into_owned())
     } else {
         Err(VinError::Invalid { length: text.len() })
+    }
+}
+
+/// Whether `text` is 17 characters of the VIN alphabet (digits and capital
+/// letters but I, O and Q).
+pub fn is_vin(text: &[u8]) -> bool {
+    text.len() == 17
+        && text
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b.is_ascii_uppercase() && !b"IOQ".contains(b)))
+}
+
+/// An `ATDPN` answer: whether the protocol is automatic (`A` first), and
+/// its digit. `None` for anything else.
+pub fn dpn(text: &str) -> Option<(bool, char)> {
+    match text.trim().as_bytes() {
+        [b'A', d] => Some((true, char::from(*d))),
+        [d] => Some((false, char::from(*d))),
+        _ => None,
     }
 }
 
@@ -458,6 +473,16 @@ mod tests {
         let mut bad = vec![0x49, 0x02, 0x01];
         bad.extend_from_slice(b"0FTEST0VEH000000O");
         assert_eq!(vin(&[bad]), Err(VinError::Invalid { length: 17 }));
+    }
+
+    #[test]
+    fn dpn_answers() {
+        assert_eq!(dpn("A6"), Some((true, '6')));
+        assert_eq!(dpn("7"), Some((false, '7')));
+        assert_eq!(dpn(" 9 "), Some((false, '9')));
+        assert_eq!(dpn("AUTO, ISO 15765-4"), None);
+        assert_eq!(dpn(""), None);
+        assert_eq!(dpn("A"), Some((false, 'A')));
     }
 
     #[test]
