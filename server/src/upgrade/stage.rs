@@ -1,7 +1,8 @@
 //! The running agent's half of an upgrade: refuse early, fetch and verify
 //! the manifest, fetch and verify the artifacts, prove the binary runs,
 //! write the rollback set, write the helper's plan, hand off to the
-//! detached helper. Nothing here changes an installed file.
+//! detached helper. Nothing here changes an installed file; on `ramboot`
+//! the verified files take their boot cache names just before the hand-off.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -56,6 +57,12 @@ pub struct Context {
     /// (ADR-010 decision 9); `None` where no agent's runs are in reach, as
     /// in `sctl upgrade` from a shell.
     pub recovery_runs: Option<crate::infra::Runs>,
+    /// The `instance` of the agent the upgrade's restart is to replace
+    /// (ADR-014 decision 6): the agent's own on the route, the running
+    /// agent's as its health gives it for `sctl upgrade` from a shell.
+    /// `None` when it is not known: the helper then counts any answer, as
+    /// before ADR-016.
+    pub instance: Option<String>,
 }
 
 /// One file the helper moves into place.
@@ -94,6 +101,12 @@ pub struct Plan {
     pub min_free_kb: u64,
     pub state_path: PathBuf,
     pub log_path: PathBuf,
+    /// The `instance` of the agent that staged (ADR-016 decision 11): an
+    /// answer that carries it, after the restart or a rollback's, comes from
+    /// the process the restart was to replace and is not counted. Absent
+    /// when it was not known.
+    #[serde(default)]
+    pub instance_before: Option<String>,
 }
 
 /// Parse an RFC 3339 instant (`2026-10-02T06:00:00Z`, fractional seconds
@@ -143,6 +156,21 @@ fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// The `instance` the agent's health gives now, read on loopback within
+/// the helper's own deadline for one read: for `sctl upgrade` from a shell,
+/// the process the helper's restart is to replace. `None` when health does
+/// not answer or names no process. It blocks.
+pub fn agent_instance(install: &InstallInfo, listen: &str) -> Option<String> {
+    use super::apply::Health as _;
+    super::apply::HttpHealth {
+        url: install.health_url(listen),
+        total: super::apply::HEALTH_READ_TOTAL,
+    }
+    .check()
+    .ok()?
+    .instance
 }
 
 /// The checks that refuse a request before anything is fetched. `Ok` is the
@@ -258,8 +286,10 @@ pub fn manifest_url(ctx: &Context, req: &Request) -> Result<String, Refusal> {
 }
 
 /// The stage directory for `version`: `<state_dir>/upgrade/stage/<version>/`,
-/// or the ramboot cache. One directory per version, so a file left by an
-/// earlier release under the same name is never mistaken for a partial
+/// or on `ramboot` `<cache_dir>/stage/<version>/`, on the boot cache's
+/// filesystem and never under a name the boot fetcher reads (ADR-016
+/// decision 10). One directory per version, so a file left by an earlier
+/// release, or the payload the unit runs, is never mistaken for a partial
 /// download of this one.
 pub fn stage_dir(ctx: &Context, version: &str) -> PathBuf {
     stage_dir_of(ctx.install.as_ref(), &ctx.state_dir, version)
@@ -268,15 +298,60 @@ pub fn stage_dir(ctx: &Context, version: &str) -> PathBuf {
 /// [`stage_dir`] from the install and the state directory alone: where an
 /// upgrade to `version` is staged, and so where its helper holds its lock.
 pub fn stage_dir_of(install: Option<&InstallInfo>, state_dir: &str, version: &str) -> PathBuf {
-    match install {
-        Some(i) if i.layout == Layout::Ramboot => i
-            .cache_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/tmp/sctl/cache")),
-        _ => super::state::upgrade_dir(state_dir)
-            .join("stage")
-            .join(version),
+    let root = match install {
+        Some(i) if i.layout == Layout::Ramboot => ramboot_cache_dir(i).join("stage"),
+        _ => super::state::upgrade_dir(state_dir).join("stage"),
+    };
+    root.join(version)
+}
+
+/// The boot fetcher's cache on a `ramboot` unit.
+fn ramboot_cache_dir(install: &InstallInfo) -> PathBuf {
+    install
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/tmp/sctl/cache"))
+}
+
+/// The first release whose `ramboot` helper takes its lock in its own stage
+/// (ADR-016 decision 10). The helper is a copy of the agent that staged, so
+/// an upgrade from a version below it has its helper's lock in the boot
+/// cache itself.
+const OWN_STAGE_FROM: &str = "0.6.15";
+
+/// Whether the helper of an upgrade from `from_version` took its lock in a
+/// `ramboot` unit's boot cache: from a version below 0.6.15, or one the
+/// state does not name or that does not parse.
+fn helper_locks_the_cache(from_version: Option<&str>) -> bool {
+    match (
+        from_version.and_then(Version::parse),
+        Version::parse(OWN_STAGE_FROM),
+    ) {
+        (Some(from), Some(own)) => from < own,
+        _ => true,
     }
+}
+
+/// Whether a helper holds the lock of the upgrade from `from_version` to
+/// `version`: the lock in that version's stage, and on `ramboot`, for an
+/// upgrade from a version below 0.6.15, the one in the boot cache itself,
+/// where that version's helper took it (its stage was the cache). The state
+/// records `from_version`, so an upgrade from 0.6.15 on never looks there. A
+/// stage that is not there holds no lock: a reboot empties `/tmp`, while the
+/// state on flash may still say `applying`.
+pub fn helper_holds_lock(
+    install: Option<&InstallInfo>,
+    state_dir: &str,
+    from_version: Option<&str>,
+    version: &str,
+) -> bool {
+    let held = |dir: &Path| dir.is_dir() && !super::apply::lock_is_free(dir);
+    held(&stage_dir_of(install, state_dir, version))
+        || install.is_some_and(|i| {
+            i.layout == Layout::Ramboot
+                && helper_locks_the_cache(from_version)
+                && held(&ramboot_cache_dir(i))
+        })
 }
 
 /// The upgrade whose helper is at work on this unit, read from disk: the
@@ -292,26 +367,63 @@ pub fn helper_at_work(
     if !on_disk.in_flight() {
         return None;
     }
-    let stage = stage_dir_of(install, state_dir, on_disk.to_version.as_deref()?);
-    (stage.is_dir() && !super::apply::lock_is_free(&stage)).then_some(on_disk)
+    helper_holds_lock(
+        install,
+        state_dir,
+        on_disk.from_version.as_deref(),
+        on_disk.to_version.as_deref()?,
+    )
+    .then_some(on_disk)
 }
 
+/// What the stage of an agent before ADR-016 left in a `ramboot` unit's
+/// boot cache, beside the payloads: its helper's copy of the binary, its
+/// plan, its log, the `ramboot.conf` it staged and its lock. The sweep stays
+/// in every release: it is the only cleanup of a stage an agent before
+/// 0.6.15 left, which `/tmp` keeps until the next reboot, it costs five
+/// unlinks per request, and it touches only names the boot fetcher never
+/// reads. The state of the request it runs for no longer names the
+/// previous upgrade's `from_version`, which would bound it.
+const LEGACY_RAMBOOT_STAGE: [&str; 5] = ["helper", "plan.json", "log", "ramboot.conf.new", "lock"];
+
 /// Remove every other version's stage directory (their downloads, helper
-/// copies and logs), keeping the space for this one.
-fn sweep_other_stages(ctx: &Context, keep: &Path) {
-    let root = super::state::upgrade_dir(&ctx.state_dir).join("stage");
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path != keep && path.is_dir() {
-            if let Err(e) = std::fs::remove_dir_all(&path) {
-                warn!(
-                    "upgrade: could not remove old stage {}: {e}",
-                    path.display()
-                );
+/// copies and logs) beside `keep`, keeping the space for this one. On
+/// `ramboot` that is under the boot cache, and the stage an agent before
+/// ADR-016 left in the cache itself goes too once no helper holds its
+/// lock: on a unit with little RAM, its helper's copy is the size of the
+/// agent.
+fn sweep_other_stages(install: &InstallInfo, keep: &Path) {
+    if let Some(root) = keep.parent() {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path != keep && path.is_dir() {
+                    if let Err(e) = std::fs::remove_dir_all(&path) {
+                        warn!(
+                            "upgrade: could not remove old stage {}: {e}",
+                            path.display()
+                        );
+                    }
+                }
             }
+        }
+    }
+    if install.layout != Layout::Ramboot {
+        return;
+    }
+    let cache = ramboot_cache_dir(install);
+    if !cache.is_dir() || !super::apply::lock_is_free(&cache) {
+        return;
+    }
+    for name in LEGACY_RAMBOOT_STAGE {
+        let path = cache.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => info!(
+                "upgrade: removed {}, left by an earlier stage",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("upgrade: could not remove {}: {e}", path.display()),
         }
     }
 }
@@ -471,6 +583,134 @@ pub fn cache_disposition(dest: &Path, expected_size: u64, expected_sha256: &str)
     }
 }
 
+/// Whether a `ramboot` unit's boot cache already holds `file` under its
+/// role's name, by its SHA-256: the one answer of [`cache_disposition`] the
+/// boot cache is asked for. A cache entry that is not the file is the
+/// payload the unit runs, never a partial download (ADR-016 decision 10):
+/// it is neither resumed nor dropped, and the staged file replaces it only
+/// once every file matched.
+fn boot_cache_holds(install: &InstallInfo, file: &ArtifactFile) -> bool {
+    install.layout == Layout::Ramboot
+        && install
+            .files
+            .get(&file.role)
+            .is_some_and(|cached| cache_disposition(cached, file.size, &file.sha256) == Cache::Keep)
+}
+
+/// On `ramboot` the stage is in RAM (`/tmp`), beside the boot cache's set
+/// until the renames, and the helper's copy of the agent is made there at
+/// that peak: the room for every byte still to fetch and for that copy, with
+/// `min_free_kb` kept free, is asked for once, before the first byte. `held`
+/// says, per file, whether the boot cache holds it already.
+fn ramboot_room(
+    install: &InstallInfo,
+    files: &[ArtifactFile],
+    held: &[bool],
+    stage: &Path,
+) -> Result<(), Refusal> {
+    let kb = |bytes: u64| bytes.div_ceil(1024);
+    let fetch: u64 = files
+        .iter()
+        .zip(held)
+        .filter(|(_, held)| !**held)
+        .map(|(file, _)| {
+            // A smaller file in the stage is resumed; a larger one is
+            // dropped and fetched whole.
+            let have = std::fs::metadata(stage.join(&file.name)).map_or(0, |m| m.len());
+            if have > file.size {
+                file.size
+            } else {
+                file.size - have
+            }
+        })
+        .sum();
+    let helper = install
+        .running()
+        .ok()
+        .and_then(|running| std::fs::metadata(running.binary).ok())
+        .map_or(0, |m| m.len());
+    let need = fetch
+        .saturating_add(helper)
+        .saturating_add(install.min_free_kb.saturating_mul(1024));
+    let free = free_bytes(stage).unwrap_or(u64::MAX);
+    if free < need {
+        return Err(Refusal::new(
+            Reason::NoSpace,
+            format!(
+                "{} has {} KB free; the stage needs {} KB: {} KB still to fetch, {} KB for the helper's copy of the agent, {} KB kept free",
+                stage.display(),
+                free / 1024,
+                kb(need),
+                kb(fetch),
+                kb(helper),
+                install.min_free_kb
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a refusal drops the stage of the version asked for on `ramboot`,
+/// where the stage is in RAM: no room, or something this code did not
+/// foresee, which the same request would meet again. Its downloads and the
+/// helper's copy would otherwise stay pinned in RAM until the next request
+/// or a reboot. A cut download keeps its stage, to resume; so does a check
+/// that refused some files, whose others matched; a refusal of the manifest
+/// leaves the stage as it was.
+fn drops_the_stage(reason: Reason) -> bool {
+    matches!(reason, Reason::NoSpace | Reason::Internal)
+}
+
+/// The check, over every staged file before the stage answers: a file
+/// whose SHA-256 is not the manifest's is dropped, so the next request
+/// downloads it afresh, and the refusal names every one of them.
+fn check_staged(staged: &[(ArtifactFile, PathBuf)]) -> Result<(), Refusal> {
+    let mut failed = Vec::new();
+    for (file, path) in staged {
+        let actual = super::sha256_file(path)
+            .map_err(|e| Refusal::new(Reason::Internal, format!("{}: {e}", path.display())))?;
+        if actual != file.sha256 {
+            let _ = std::fs::remove_file(path);
+            failed.push(format!(
+                "{}: got {actual}, the manifest says {}",
+                file.name, file.sha256
+            ));
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(Refusal::new(Reason::Sha256Mismatch, failed.join("; ")))
+    }
+}
+
+/// On `ramboot`, just before the hand-off: each staged file renamed onto
+/// its boot cache name, the name the boot fetcher reads (ADR-016 decision
+/// 10). The cache then holds the set `ramboot.conf.new` names, as at the
+/// hand-off before, so a rollback still fetches the previous set from its
+/// mirror. A rename that fails ends the request; the boot fetcher discards
+/// a cache file whose SHA-256 its config does not name, so a set moved in
+/// part starts the running version from its own mirror.
+fn into_boot_cache(
+    install: &InstallInfo,
+    staged: &[(ArtifactFile, PathBuf)],
+) -> Result<(), Refusal> {
+    for (file, path) in staged {
+        let Some(target) = install.files.get(&file.role) else {
+            info!(role = %file.role, "upgrade: no boot cache name for this role; left in the stage");
+            continue;
+        };
+        std::fs::rename(path, target).map_err(|e| {
+            Refusal::new(
+                Reason::Internal,
+                format!("rename {} onto {}: {e}", path.display(), target.display()),
+            )
+        })?;
+        info!("upgrade: {} is now {}", file.name, target.display());
+    }
+    Ok(())
+}
+
 /// The new `ramboot.conf`: the current one with every URL and SHA-256 the
 /// manifest covers replaced.
 pub fn ramboot_conf(current: &str, files: &[ArtifactFile], mirror_base: &str) -> String {
@@ -515,9 +755,27 @@ pub fn ramboot_conf(current: &str, files: &[ArtifactFile], mirror_base: &str) ->
 pub async fn run(ctx: Context, req: Request, handle: Arc<Handle>) {
     let state = handle.current();
     match stage(&ctx, &req, &handle).await {
-        Ok(()) => {}
+        Ok(()) => {
+            // The helper's restart is to end this process. Where it did not
+            // (ADR-016 decision 11), this agent still answers, and reports
+            // what the helper writes: it watches the state file until the
+            // outcome is in.
+            tokio::spawn(super::watch::watch_until_done(handle));
+        }
         Err(refusal) => {
             warn!("upgrade: not applied: {refusal}");
+            let ramboot = ctx
+                .install
+                .as_ref()
+                .is_some_and(|i| i.layout == Layout::Ramboot);
+            if ramboot && drops_the_stage(refusal.reason) {
+                let dir = stage_dir(&ctx, &req.version);
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => info!("upgrade: removed the stage {}", dir.display()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => warn!("upgrade: could not remove {}: {e}", dir.display()),
+                }
+            }
             handle.set(state.not_applied(refusal.reason, refusal.detail));
         }
     }
@@ -605,29 +863,36 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
 
     // The artifacts, into this version's stage.
     let stage = stage_dir(ctx, &manifest.version);
-    sweep_other_stages(ctx, &stage);
+    sweep_other_stages(install, &stage);
     std::fs::create_dir_all(&stage)
         .map_err(|e| Refusal::new(Reason::Internal, format!("mkdir {}: {e}", stage.display())))?;
     let dir_url = manifest_target.with_path(&manifest_target.dir());
+    let held: Vec<bool> = files
+        .iter()
+        .map(|file| boot_cache_holds(install, file))
+        .collect();
+    if install.layout == Layout::Ramboot {
+        ramboot_room(install, files, &held, &stage)?;
+    }
     let mut staged: Vec<(ArtifactFile, PathBuf)> = Vec::new();
-    for file in files {
-        let dest = if install.layout == Layout::Ramboot {
-            install
-                .files
-                .get(&file.role)
-                .cloned()
-                .unwrap_or_else(|| stage.join(&file.name))
-        } else {
-            stage.join(&file.name)
-        };
+    for (file, held) in files.iter().zip(held) {
+        if held {
+            // A role this release did not change: the boot cache already
+            // holds the very file, by its hash. Nothing to fetch or move.
+            info!(file = %file.name, "upgrade: the boot cache holds it already");
+            continue;
+        }
+        let dest = stage.join(&file.name);
         let cached = cache_disposition(&dest, file.size, &file.sha256);
         if cached == Cache::Stale {
-            // An older payload at least as large as this one (a ramboot cache
-            // holds the live files): trusting it by size made the first
-            // request of an upgrade fail its SHA-256 (ADR-002).
+            // A file at least as large as this one that is not it: trusting
+            // it by size made the first request of an upgrade fail its
+            // SHA-256 (ADR-002).
             let _ = std::fs::remove_file(&dest);
         }
         if cached != Cache::Keep {
+            // A smaller file here is this version's own partial download:
+            // nothing else is ever written in its stage (ADR-016 decision 10).
             let have = std::fs::metadata(&dest).map_or(0, |m| m.len());
             need_space(&stage, file.size.saturating_sub(have), install.min_free_kb)?;
             fetcher
@@ -640,22 +905,9 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
                 .await
                 .map_err(|e| Refusal::new(Reason::DownloadFailed, e))?;
         }
-        let actual = super::sha256_file(&dest)
-            .map_err(|e| Refusal::new(Reason::Internal, format!("{}: {e}", dest.display())))?;
-        if actual != file.sha256 {
-            // A stale partial from an older attempt: drop it and say so; the
-            // next request downloads it afresh.
-            let _ = std::fs::remove_file(&dest);
-            return Err(Refusal::new(
-                Reason::Sha256Mismatch,
-                format!(
-                    "{}: got {actual}, the manifest says {}",
-                    file.name, file.sha256
-                ),
-            ));
-        }
         staged.push((file.clone(), dest));
     }
+    check_staged(&staged)?;
 
     // The binary must run here before anything moves.
     if install.layout.can_prove_binary() {
@@ -752,6 +1004,7 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
         min_free_kb: install.min_free_kb,
         state_path: handle.path().to_path_buf(),
         log_path: stage.join("log"),
+        instance_before: ctx.instance.clone(),
     };
     let plan_path = stage.join("plan.json");
     std::fs::write(
@@ -771,6 +1024,16 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
     set_mode(&helper, 0o755).map_err(|e| Refusal::new(Reason::Internal, e))?;
     // The old helper's log starts afresh for this attempt.
     let _ = std::fs::remove_file(&plan.log_path);
+    // On `ramboot`, the staged files go onto their boot cache names after
+    // the wait for recovery runs, just before `applying`: through the wait
+    // the cache still holds the set `ramboot.conf` names.
+    let into_cache = || {
+        if install.layout == Layout::Ramboot {
+            into_boot_cache(install, &staged)
+        } else {
+            Ok(())
+        }
+    };
     let applying = || {
         UpgradeState::staging(
             req.request_id.clone(),
@@ -779,7 +1042,7 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
         )
         .with_phase(Phase::Applying)
     };
-    hand_off(ctx, handle, applying, || {
+    hand_off(ctx, handle, into_cache, applying, || {
         spawn_helper(
             &helper,
             &upgrade_helper_args(&stage),
@@ -795,17 +1058,20 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
 }
 
 /// The hand-off (step 6 of `docs/upgrade.md`): wait for the Infra recovery
-/// runs in progress, then write the state `applying` builds, stamped then,
-/// and start the helper with `spawn`. The helper restarts the agent: a
-/// recovery run in progress, maybe a power cycle between off and on, ends
-/// first.
+/// runs in progress, then `prepare` (on `ramboot`, the renames onto the boot
+/// cache), then write the state `applying` builds, stamped then, and start
+/// the helper with `spawn`. The helper restarts the agent: a recovery run in
+/// progress, maybe a power cycle between off and on, ends first. A `prepare`
+/// that fails ends the request with its refusal, still `staging`.
 async fn hand_off(
     ctx: &Context,
     handle: &Handle,
+    prepare: impl FnOnce() -> Result<(), Refusal>,
     applying: impl FnOnce() -> UpgradeState,
     spawn: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), Refusal> {
     wait_for_recovery_runs(ctx).await;
+    prepare()?;
     handle.set(applying());
     spawn().map_err(|e| Refusal::new(Reason::Internal, e))
 }
@@ -940,6 +1206,7 @@ pub fn spawn_helper(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::upgrade::state::Outcome;
 
     #[test]
     fn rfc3339_parses_utc_offsets_and_fractions() {
@@ -1109,6 +1376,7 @@ mod tests {
             hold_file: PathBuf::from("/nonexistent/upgrade-hold"),
             running_version: "0.6.7.100".into(),
             recovery_runs: None,
+            instance: None,
         }
     }
 
@@ -1292,10 +1560,16 @@ mod tests {
         let bound = crate::infra::monitor::RECOVERY_LIMIT + std::time::Duration::from_secs(1);
         tokio::time::timeout(
             bound,
-            hand_off(ctx, handle, applying, || {
-                started.set(Some((at.elapsed(), handle.current().phase)));
-                Ok(())
-            }),
+            hand_off(
+                ctx,
+                handle,
+                || Ok(()),
+                applying,
+                || {
+                    started.set(Some((at.elapsed(), handle.current().phase)));
+                    Ok(())
+                },
+            ),
         )
         .await
         .expect("bounded by a run's limit")
@@ -1424,6 +1698,631 @@ mod tests {
             out,
             "RUN_DIR='/tmp/sctl'\nSERVER_URL='http://mirror/0.6.8.1/sctl-server-mips_24kc.gz'\nSERVER_SHA256='11'\nSERVER_GZIP='1'\nPLUGIN_URL='http://mirror/0.6.8.1/sctl-comms-quectel-mips_24kc.so.gz'\nPLUGIN_SHA256='22'\nMIN_TMP_KB='24576'\n"
         );
+    }
+
+    /// What the test's relay serves, and what it was asked.
+    #[derive(Default)]
+    struct Relay {
+        files: std::collections::HashMap<String, Vec<u8>>,
+        /// Each request: its path, and where its `Range` starts.
+        asked: Vec<(String, Option<u64>)>,
+    }
+
+    impl Relay {
+        /// The requests for `name`, each with where its `Range` starts.
+        fn asked_for(&self, name: &str) -> Vec<Option<u64>> {
+            self.asked
+                .iter()
+                .filter(|(path, _)| path.ends_with(&format!("/{name}")))
+                .map(|(_, range)| *range)
+                .collect()
+        }
+    }
+
+    /// A plain HTTP/1.1 relay on loopback that serves `relay`'s files, with
+    /// `Range`, and records every request.
+    async fn serve_relay(relay: Arc<std::sync::Mutex<Relay>>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let relay = relay.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let mut range = None;
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).await.unwrap_or(0) == 0 || header == "\r\n"
+                        {
+                            break;
+                        }
+                        if let Some(r) = header.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            range = r.trim().trim_end_matches('-').parse::<usize>().ok();
+                        }
+                    }
+                    let body = {
+                        let mut relay = relay.lock().unwrap();
+                        relay.asked.push((path.clone(), range.map(|r| r as u64)));
+                        relay.files.get(&path).cloned()
+                    };
+                    let (status, bytes) = match (body, range) {
+                        (None, _) => ("404 Not Found", Vec::new()),
+                        (Some(b), Some(from)) if from < b.len() => {
+                            ("206 Partial Content", b[from..].to_vec())
+                        }
+                        (Some(_), Some(_)) => ("416 Range Not Satisfiable", Vec::new()),
+                        (Some(b), None) => ("200 OK", b),
+                    };
+                    let mut stream = reader.into_inner();
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&bytes).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// The version a `ramboot` unit is asked for, and the one it runs.
+    const TO: &str = "0.6.15.1";
+    const FROM: &str = "0.6.14.1";
+
+    /// A release's files on a `ramboot` unit: role, bundle name, boot cache
+    /// name.
+    const ROLES: [(&str, &str, &str); 4] = [
+        ("server", "sctl-server.gz", "sctl-server.payload"),
+        ("plugin", "sctl-comms.so.gz", "sctl-comms.payload"),
+        ("libc", "libc.so.gz", "musl-libc.payload"),
+        ("libgcc", "libgcc_s.so.1.gz", "libgcc.payload"),
+    ];
+
+    /// A payload's bytes: `size` of them, different per role and version.
+    fn payload(role: &str, version: &str, size: usize) -> Vec<u8> {
+        format!("{role} {version} ")
+            .bytes()
+            .cycle()
+            .take(size)
+            .collect()
+    }
+
+    /// A `ramboot` unit in a scratch directory, its boot cache holding the
+    /// payloads it runs, a relay serving the release `TO`, and a stand-in
+    /// for the helper: a script `/bin/sh` runs, as the unit's loader words
+    /// would run the helper. Nothing else is started.
+    struct RambootUnit {
+        dir: PathBuf,
+        install: InstallInfo,
+        signer: crate::upgrade::manifest::testing::TestSigner,
+        relay: Arc<std::sync::Mutex<Relay>>,
+        addr: std::net::SocketAddr,
+        handle: Arc<Handle>,
+    }
+
+    impl RambootUnit {
+        /// `running`: each role's payload in the boot cache now. `release`:
+        /// each role's file in the release `TO`.
+        async fn new(tag: &str, running: &[(&str, Vec<u8>)], release: &[(&str, Vec<u8>)]) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("sctl-ramboot-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for sub in ["cache", "etc", "bin", "state", "rollback"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            let mut install = InstallInfo::defaults(Layout::Ramboot, TARGET);
+            install.files.clear();
+            for (role, _, cached) in ROLES {
+                install
+                    .files
+                    .insert(role.to_string(), dir.join("cache").join(cached));
+            }
+            install.cache_dir = Some(dir.join("cache"));
+            install.ramboot_conf = Some(dir.join("etc").join("ramboot.conf"));
+            install.rollback_dir = dir.join("rollback");
+            install.min_free_kb = 0;
+            install.helper_prefix = vec![
+                "/bin/sh".to_string(),
+                dir.join("helper.sh").display().to_string(),
+            ];
+            std::fs::write(dir.join("bin").join("sctl-server"), b"the running binary").unwrap();
+            std::fs::write(
+                install.ramboot_conf_path(),
+                format!(
+                    "BIN='{}'\nSERVER_URL='http://mirror.example/{FROM}/sctl-server.gz'\nSERVER_SHA256='aa'\n",
+                    dir.join("bin").join("sctl-server").display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join("helper.sh"), "exit 0\n").unwrap();
+            for (role, bytes) in running {
+                std::fs::write(&install.files[*role], bytes).unwrap();
+            }
+
+            let signer = crate::upgrade::manifest::testing::TestSigner::new();
+            let mut relay = Relay::default();
+            let mut listed = Vec::new();
+            for (role, bytes) in release {
+                let name = ROLES.iter().find(|r| r.0 == *role).unwrap().1;
+                listed.push(serde_json::json!({
+                    "role": role,
+                    "name": name,
+                    "size": bytes.len(),
+                    "sha256": sha256_of(bytes),
+                    "gzip": true,
+                }));
+                relay.files.insert(format!("/r/{TO}/{name}"), bytes.clone());
+            }
+            let manifest = serde_json::json!({
+                "v": 1,
+                "version": TO,
+                "channel": "candidate",
+                "targets": { TARGET: { "files": listed } }
+            })
+            .to_string();
+            relay.files.insert(
+                format!("/r/{TO}/release.json.sig"),
+                signer.sign(manifest.as_bytes()).into_bytes(),
+            );
+            relay
+                .files
+                .insert(format!("/r/{TO}/release.json"), manifest.into_bytes());
+            let relay = Arc::new(std::sync::Mutex::new(relay));
+            let addr = serve_relay(relay.clone()).await;
+            let handle = Arc::new(Handle::open(dir.join("state").to_str().unwrap()));
+            Self {
+                dir,
+                install,
+                signer,
+                relay,
+                addr,
+                handle,
+            }
+        }
+
+        fn ctx(&self) -> Context {
+            Context {
+                state_dir: self.dir.join("state").display().to_string(),
+                listen: "127.0.0.1:1".into(),
+                install: Some(self.install.clone()),
+                tunnel: None,
+                trust_keys: vec![self.signer.public_key()],
+                config_path: None,
+                hold: false,
+                hold_file: self.dir.join("no-hold"),
+                running_version: FROM.into(),
+                recovery_runs: None,
+                instance: Some("the-agent-that-staged".into()),
+            }
+        }
+
+        fn stage(&self) -> PathBuf {
+            stage_dir_of(
+                Some(&self.install),
+                &self.dir.join("state").display().to_string(),
+                TO,
+            )
+        }
+
+        /// Serve `bytes` in place of `role`'s file, the manifest unchanged.
+        fn serve_instead(&self, role: &str, bytes: Vec<u8>) {
+            let name = ROLES.iter().find(|r| r.0 == role).unwrap().1;
+            self.relay
+                .lock()
+                .unwrap()
+                .files
+                .insert(format!("/r/{TO}/{name}"), bytes);
+        }
+
+        /// The boot cache's file for `role`.
+        fn cached(&self, role: &str) -> Vec<u8> {
+            std::fs::read(&self.install.files[role]).unwrap()
+        }
+
+        /// The request for `TO`, as the fleet sends it.
+        fn request(&self) -> Request {
+            Request {
+                version: TO.into(),
+                request_id: Some("r-1".into()),
+                manifest_url: Some(format!("http://{}/r/{TO}/release.json", self.addr)),
+                mirror_base: Some(format!("http://mirror.example/{TO}/")),
+                ..Request::default()
+            }
+        }
+
+        /// One request, as the route takes it: the state `staging`, then
+        /// the staging; the state it ends in.
+        async fn ask(&self) -> UpgradeState {
+            let req = self.request();
+            self.handle
+                .set(UpgradeState::staging(req.request_id.clone(), FROM, TO));
+            run(self.ctx(), req, self.handle.clone()).await;
+            self.handle.current()
+        }
+    }
+
+    impl Drop for RambootUnit {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn sha256_of(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        crate::upgrade::hex_lower(&sha2::Sha256::digest(bytes))
+    }
+
+    /// The release `TO`: each role's file, of its own size.
+    fn release() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("server", payload("server", TO, 4000)),
+            ("plugin", payload("plugin", TO, 3000)),
+            ("libc", payload("libc", TO, 2000)),
+            ("libgcc", payload("libgcc", TO, 1000)),
+        ]
+    }
+
+    fn of<'a>(files: &'a [(&str, Vec<u8>)], role: &str) -> &'a [u8] {
+        &files.iter().find(|(r, _)| *r == role).unwrap().1
+    }
+
+    /// The defect of the bench WE826 (ADR-016 decision 10): the stage was
+    /// the boot cache, so a running payload smaller than the new file was
+    /// taken for a partial download and resumed, and the request failed
+    /// its SHA-256. Each version now stages in a directory of its own: the
+    /// running payloads, smaller, larger or the same size as the new files,
+    /// are never resumed, and one request stages them all. A role the
+    /// release did not change is kept from the cache, never fetched.
+    #[tokio::test]
+    async fn a_ramboot_unit_stages_in_a_directory_of_its_own_and_never_resumes_its_cache() {
+        let new = release();
+        let running = vec![
+            ("server", payload("server", FROM, 1500)),
+            ("plugin", payload("plugin", FROM, 3500)),
+            ("libc", payload("libc", FROM, 2000)),
+            ("libgcc", of(&new, "libgcc").to_vec()),
+        ];
+        let unit = RambootUnit::new("own-dir", &running, &new).await;
+        // What an earlier agent's stage left in the cache, and another
+        // version's stage: swept.
+        let cache = unit.dir.join("cache");
+        for name in LEGACY_RAMBOOT_STAGE {
+            std::fs::write(cache.join(name), b"left").unwrap();
+        }
+        let other = cache.join("stage").join("0.6.14.9");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("helper"), b"left").unwrap();
+
+        let ended = unit.ask().await;
+        assert_eq!(ended.phase, Phase::Applying, "{ended:?}");
+        let relay = unit.relay.lock().unwrap();
+        for role in ["server", "plugin", "libc"] {
+            let name = ROLES.iter().find(|r| r.0 == role).unwrap().1;
+            assert_eq!(relay.asked_for(name), [None], "{role}: one fetch, from 0");
+            assert_eq!(unit.cached(role), of(&new, role), "{role}: the new file");
+        }
+        assert!(
+            relay.asked_for("libgcc_s.so.1.gz").is_empty(),
+            "kept from the cache"
+        );
+        assert_eq!(unit.cached("libgcc"), of(&new, "libgcc"));
+        drop(relay);
+        // Staged beside the cache, never under a name the fetcher reads;
+        // nothing of the set is left in the stage, the conf is.
+        let stage = unit.stage();
+        assert_eq!(stage, cache.join("stage").join(TO));
+        assert!(stage.join("ramboot.conf.new").is_file());
+        assert!(stage.join("plan.json").is_file());
+        for (_, name, _) in ROLES {
+            assert!(!stage.join(name).exists(), "{name} moved to the cache");
+        }
+        assert!(!other.exists(), "another version's stage is swept");
+        for name in LEGACY_RAMBOOT_STAGE {
+            assert!(
+                !cache.join(name).exists(),
+                "{name} of an earlier stage is swept"
+            );
+        }
+        let plan: Plan =
+            serde_json::from_slice(&std::fs::read(stage.join("plan.json")).unwrap()).unwrap();
+        assert_eq!(
+            plan.instance_before.as_deref(),
+            Some("the-agent-that-staged")
+        );
+        assert_eq!(
+            plan.swaps.len(),
+            1,
+            "on ramboot the helper swaps the conf alone"
+        );
+    }
+
+    /// A partial download in this version's own stage is this version's:
+    /// it is resumed where it stopped.
+    #[tokio::test]
+    async fn a_partial_download_in_the_versions_stage_is_resumed() {
+        let new = release();
+        let running: Vec<(&str, Vec<u8>)> = ROLES
+            .iter()
+            .map(|(role, _, _)| (*role, payload(role, FROM, 2500)))
+            .collect();
+        let unit = RambootUnit::new("resume", &running, &new).await;
+        let stage = unit.stage();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("sctl-server.gz"), &of(&new, "server")[..1234]).unwrap();
+
+        let ended = unit.ask().await;
+        assert_eq!(ended.phase, Phase::Applying, "{ended:?}");
+        assert_eq!(
+            unit.relay.lock().unwrap().asked_for("sctl-server.gz"),
+            [Some(1234)]
+        );
+        assert_eq!(unit.cached("server"), of(&new, "server"));
+    }
+
+    /// Every file is checked before the stage answers: two files that are
+    /// not the manifest's are refused once, both named and both dropped,
+    /// and no file moves into the cache, the ones that matched included.
+    /// The next request fetches the two again and stages the set.
+    #[tokio::test]
+    async fn every_file_that_fails_its_check_is_named_dropped_and_nothing_moves() {
+        let new = release();
+        let running: Vec<(&str, Vec<u8>)> = ROLES
+            .iter()
+            .map(|(role, _, _)| (*role, payload(role, FROM, 1800)))
+            .collect();
+        let unit = RambootUnit::new("check", &running, &new).await;
+        unit.serve_instead("server", payload("not the server", TO, 4000));
+        unit.serve_instead("plugin", payload("not the plugin", TO, 3000));
+
+        let ended = unit.ask().await;
+        assert_eq!(ended.outcome, Some(Outcome::NotApplied), "{ended:?}");
+        assert_eq!(ended.reason, Some(Reason::Sha256Mismatch));
+        let detail = ended.detail.unwrap();
+        assert!(
+            detail.contains("sctl-server.gz: got") && detail.contains("sctl-comms.so.gz: got"),
+            "{detail}"
+        );
+        let stage = unit.stage();
+        assert!(!stage.join("sctl-server.gz").exists());
+        assert!(!stage.join("sctl-comms.so.gz").exists());
+        assert!(
+            stage.join("libc.so.gz").exists(),
+            "a file that matched stays staged"
+        );
+        for (role, bytes) in &running {
+            assert_eq!(&unit.cached(role), bytes, "{role}: nothing moved");
+        }
+
+        unit.serve_instead("server", of(&new, "server").to_vec());
+        unit.serve_instead("plugin", of(&new, "plugin").to_vec());
+        let ended = unit.ask().await;
+        assert_eq!(ended.phase, Phase::Applying, "{ended:?}");
+        let relay = unit.relay.lock().unwrap();
+        assert_eq!(relay.asked_for("sctl-server.gz"), [None, None]);
+        assert_eq!(relay.asked_for("sctl-comms.so.gz"), [None, None]);
+        assert_eq!(relay.asked_for("libc.so.gz"), [None], "kept in the stage");
+        drop(relay);
+        for (role, bytes) in &new {
+            assert_eq!(&unit.cached(role), bytes, "{role}");
+        }
+    }
+
+    /// The staged files are renamed onto the boot cache only once the Infra
+    /// recovery runs in progress have ended, just before `applying` is
+    /// written and the helper starts (ADR-016 decision 10). Through that
+    /// wait, up to a run's 300 s, the state says `staging` and the cache
+    /// still holds the set `ramboot.conf` names: an agent respawned
+    /// meanwhile starts from its cache, with nothing to fetch again.
+    #[tokio::test]
+    async fn the_cache_takes_the_staged_files_only_once_the_recovery_runs_end() {
+        let new = release();
+        let running: Vec<(&str, Vec<u8>)> = ROLES
+            .iter()
+            .map(|(role, _, _)| (*role, payload(role, FROM, 1800)))
+            .collect();
+        let unit = RambootUnit::new("recovery", &running, &new).await;
+        let runs = crate::infra::Runs::default();
+        let in_progress = runs.start("pdu").unwrap();
+        let mut ctx = unit.ctx();
+        ctx.recovery_runs = Some(runs);
+        let req = unit.request();
+        unit.handle
+            .set(UpgradeState::staging(req.request_id.clone(), FROM, TO));
+        let staging = tokio::spawn(run(ctx, req, unit.handle.clone()));
+
+        // The stage is made and the helper copied: the agent waits. Each
+        // download is synced to disk, which on a busy disk takes seconds.
+        let helper = unit.stage().join("helper");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(2);
+        while !helper.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no helper copy: {:?}",
+                unit.handle.current()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(unit.handle.current().phase, Phase::Staging);
+        for (role, bytes) in &running {
+            assert!(unit.cached(role) == *bytes, "{role}: moved during the wait");
+        }
+
+        drop(in_progress);
+        staging.await.unwrap();
+        assert_eq!(unit.handle.current().phase, Phase::Applying);
+        for (role, bytes) in &new {
+            assert!(
+                unit.cached(role) == *bytes,
+                "{role}: not moved after the wait"
+            );
+        }
+    }
+
+    /// On `ramboot` the stage sits in RAM beside the cache until the
+    /// renames, and the helper's copy of the agent is made at that peak:
+    /// the room for all of it is asked for once, before the first byte, and
+    /// the refusal names each part. A refusal for room drops the stage, a
+    /// partial download of an earlier request included, so nothing is left
+    /// pinned in RAM until the next request.
+    #[tokio::test]
+    async fn a_ramboot_stage_asks_for_its_whole_peak_before_the_first_byte() {
+        let new = release();
+        let running = vec![
+            ("server", payload("server", FROM, 1500)),
+            ("plugin", payload("plugin", FROM, 3500)),
+            ("libc", payload("libc", FROM, 2000)),
+            ("libgcc", of(&new, "libgcc").to_vec()),
+        ];
+        let mut unit = RambootUnit::new("room", &running, &new).await;
+        let stage = unit.stage();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("sctl-server.gz"), &of(&new, "server")[..1000]).unwrap();
+        // More room kept free than any filesystem has.
+        let keep_kb: u64 = 1 << 40;
+        unit.install.min_free_kb = keep_kb;
+
+        let ended = unit.ask().await;
+        assert_eq!(ended.outcome, Some(Outcome::NotApplied), "{ended:?}");
+        assert_eq!(ended.reason, Some(Reason::NoSpace));
+        let detail = ended.detail.unwrap();
+        // Still to fetch: the server's 3000 bytes past its partial, the
+        // plugin's 3000 and the libc's 2000; the libgcc the cache holds is
+        // not fetched. The helper: the running binary's 18 bytes.
+        let fetch = 3000 + 3000 + 2000;
+        let helper = "the running binary".len() as u64;
+        let kb = |bytes: u64| bytes.div_ceil(1024);
+        let need = kb(fetch + helper + keep_kb * 1024);
+        assert!(
+            detail.contains(&format!("needs {need} KB"))
+                && detail.contains(&format!("{} KB still to fetch", kb(fetch)))
+                && detail.contains(&format!(
+                    "{} KB for the helper's copy of the agent",
+                    kb(helper)
+                ))
+                && detail.contains(&format!("{keep_kb} KB kept free")),
+            "{detail}"
+        );
+        let relay = unit.relay.lock().unwrap();
+        assert!(
+            relay
+                .asked
+                .iter()
+                .all(|(path, _)| path.ends_with("/release.json")
+                    || path.ends_with("/release.json.sig")),
+            "nothing fetched: {:?}",
+            relay.asked
+        );
+        drop(relay);
+        assert!(
+            !stage.exists(),
+            "the stage is dropped, its partial file too"
+        );
+        for (role, bytes) in &running {
+            assert!(unit.cached(role) == *bytes, "{role}: moved");
+        }
+    }
+
+    /// The agent that staged watches the state file after the hand-off
+    /// (ADR-016 decision 11): a helper whose restart did not end it writes
+    /// `rolled_back`, and the agent that still answers reports it, where it
+    /// said `applying` for good.
+    #[tokio::test]
+    async fn the_agent_that_staged_reports_what_its_helper_writes() {
+        let new = release();
+        let unit = RambootUnit::new("watch", &[], &new).await;
+        let written = unit.dir.join("rolled-back.json");
+        let state_file = unit.handle.path().to_path_buf();
+        let tmp = state_file.with_extension("json.helper");
+        std::fs::write(
+            &written,
+            serde_json::to_vec(
+                &UpgradeState::staging(Some("r-1".into()), FROM, TO)
+                    .with_phase(Phase::Applying)
+                    .finished(Outcome::RolledBack),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // The stand-in helper: written whole beside the state, renamed
+        // over it, as the helper writes it. Paths of this test's own.
+        std::fs::write(
+            unit.dir.join("helper.sh"),
+            format!(
+                "cp '{}' '{}' && mv '{}' '{}'\n",
+                written.display(),
+                tmp.display(),
+                tmp.display(),
+                state_file.display()
+            ),
+        )
+        .unwrap();
+
+        let state = unit.ask().await;
+        assert!(
+            state.phase == Phase::Applying || state.outcome == Some(Outcome::RolledBack),
+            "{state:?}"
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while unit.handle.current().outcome != Some(Outcome::RolledBack) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the agent still says {:?}",
+                unit.handle.current()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(unit.handle.current().phase, Phase::Done);
+    }
+
+    /// The helper of an upgrade from a version below 0.6.15 took its lock in
+    /// a `ramboot` unit's boot cache; from 0.6.15 on, in its own stage. The
+    /// state records `from_version`, so the cache is looked at only for the
+    /// first, and looking makes no lock file there.
+    #[test]
+    fn the_boot_caches_lock_is_looked_at_only_for_an_upgrade_from_before_0_6_15() {
+        let dir = std::env::temp_dir().join(format!("sctl-cache-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut install = InstallInfo::defaults(Layout::Ramboot, TARGET);
+        install.cache_dir = Some(cache.clone());
+        let state_dir = dir.join("state").display().to_string();
+        let holds = |from: Option<&str>| helper_holds_lock(Some(&install), &state_dir, from, TO);
+
+        assert!(!holds(Some("0.6.14.354")));
+        assert!(!cache.join("lock").exists(), "looking made no lock file");
+
+        let lock = crate::upgrade::apply::take_lock(&cache).unwrap();
+        assert!(
+            holds(Some("0.6.14.354")),
+            "an old helper at work in the cache"
+        );
+        assert!(holds(None), "a state that names no version: looked at");
+        assert!(holds(Some("not a version")));
+        assert!(
+            !holds(Some("0.6.15.1")),
+            "from 0.6.15 on, never the cache's"
+        );
+        assert!(!holds(Some("0.6.16")));
+        drop(lock);
+
+        // The version's own stage, whatever the version it is from.
+        let stage = stage_dir_of(Some(&install), &state_dir, TO);
+        std::fs::create_dir_all(&stage).unwrap();
+        let lock = crate::upgrade::apply::take_lock(&stage).unwrap();
+        assert!(holds(Some("0.6.15.1")));
+        assert!(holds(Some("0.6.14.354")));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

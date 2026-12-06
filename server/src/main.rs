@@ -225,7 +225,7 @@ async fn run_upgrade_cli(
             return 1;
         }
     };
-    let ctx = sctl::upgrade::stage::Context {
+    let mut ctx = sctl::upgrade::stage::Context {
         state_dir: config.server.state_dir().to_string(),
         listen: config.server.listen.clone(),
         install,
@@ -237,6 +237,8 @@ async fn run_upgrade_cli(
         running_version: VERSION.to_string(),
         // Another process: the agent's recovery runs are not in reach here.
         recovery_runs: None,
+        // Read below, once nothing refuses the request.
+        instance: None,
     };
     let req = sctl::upgrade::stage::Request {
         version: version.clone(),
@@ -264,6 +266,18 @@ async fn run_upgrade_cli(
     if handle.current().in_flight() {
         eprintln!("an upgrade is in flight: {:?}", handle.current());
         return 1;
+    }
+    // The process the helper's restart is to replace is the agent, not
+    // this one: its instance as its health gives it now, read off the
+    // runtime (a blocking read, at most 5 s). None when it does not answer.
+    if let Some(install) = ctx.install.clone() {
+        let listen = ctx.listen.clone();
+        ctx.instance = tokio::task::spawn_blocking(move || {
+            sctl::upgrade::stage::agent_instance(&install, &listen)
+        })
+        .await
+        .ok()
+        .flatten();
     }
     handle.set(UpgradeState::staging(
         req.request_id.clone(),
@@ -877,10 +891,14 @@ async fn run_server(config_path: Option<&str>, skip_lock: bool) {
     let upgrade = Arc::new(sctl::upgrade::state::Handle::open(
         config.server.state_dir(),
     ));
-    let upgrade_stage_dir = sctl::upgrade::state::upgrade_dir(config.server.state_dir())
-        .join("stage")
-        .join(upgrade.current().to_version.unwrap_or_default());
-    let helper_working = sctl::upgrade::watch::reconcile(&upgrade, &upgrade_stage_dir, VERSION);
+    // The helper's lock is looked for in the stage the upgrade route names
+    // (on `ramboot`, under the boot cache), where the helper takes it.
+    let helper_working = sctl::upgrade::watch::reconcile(
+        &upgrade,
+        install.as_ref(),
+        config.server.state_dir(),
+        VERSION,
+    );
     if helper_working {
         tokio::spawn(sctl::upgrade::watch::watch_until_done(upgrade.clone()));
     }

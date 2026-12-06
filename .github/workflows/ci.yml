@@ -56,6 +56,18 @@ jobs:
         run: test ! -e server/bindings || (echo "stray ts-rs output at server/bindings — the workspace .cargo/config.toml env should make this impossible; investigate" && exit 1)
       - run: cargo doc --workspace --no-deps
 
+  # The shared ramboot init's stop, start and restart with no procd, run for
+  # real on a copy whose paths point into a scratch directory (ADR-016
+  # decision 11, TRD-13 3.8), under the runner's sh and BusyBox's ash, the
+  # shell of the units that run it.
+  ramboot-init:
+    name: Ramboot init (sh, BusyBox ash)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y busybox
+      - run: sh devices/common/tests/ramboot-init-test.sh
+
   # Every release target is musl, and the job above tests on glibc. std's
   # custom_flags drops the flags in O_ACCMODE, which on musl holds O_PATH:
   # 0.6.12's file gate opened the files it judged on every release binary
