@@ -10,6 +10,10 @@ under per-component headings. `server/CHANGELOG.md` is frozen.
 
 ## [Unreleased]
 
+### Vehicle reader (ADR-016, TRD-13)
+- **The reader is a build feature.** `sctl obd` and its bench bridge are compiled into the `mips_24kc` device server only, the build the WE826 and the XE300 run: the cargo feature `obd`, which `devices/we826-qwd/build.sh` and `devices/xe300/build.sh` pass to the server and never to the plugin. Every other server, the relay's included, carries none of it: `sctl obd` is an unknown command there and `sctl help` lists no `obd`. CI lints and tests the server in both modes, and `scripts/check-no-reader.sh` fails a default release build that lists `obd` or holds the reader's strings.
+- **`sctl obd bridge`** is in the same build: a bench tool whose help says it is not read only.
+
 ## [0.6.14] - 2026-11-23
 
 ### Restart

@@ -81,7 +81,8 @@ enum Command {
         args: Vec<String>,
     },
     /// `sctl obd <verb> ...`: a vehicle's OBD-II through a USB adapter
-    /// (ADR-015).
+    /// (ADR-015), in a build with the `obd` feature only (ADR-016).
+    #[cfg(feature = "obd")]
     Obd {
         args: Vec<String>,
     },
@@ -138,6 +139,7 @@ async fn main() {
         Command::Net { args } => {
             std::process::exit(sctl::net_tools::main(args).await);
         }
+        #[cfg(feature = "obd")]
         Command::Obd { args } => {
             std::process::exit(sctl::obd::main(&args));
         }
@@ -327,6 +329,7 @@ where
                 "supervise" => Ok(Command::PrintHelp(supervise_help())),
                 "upgrade" => Ok(Command::PrintHelp(upgrade_help())),
                 "net" => Ok(Command::PrintHelp(sctl::net_tools::help())),
+                #[cfg(feature = "obd")]
                 "obd" => Ok(Command::PrintHelp(sctl::obd::help())),
                 other => Err(format!("unknown help topic '{other}'")),
             }
@@ -348,6 +351,7 @@ where
             args.remove(0);
             Ok(Command::Net { args })
         }
+        #[cfg(feature = "obd")]
         "obd" => {
             args.remove(0);
             Ok(Command::Obd { args })
@@ -494,11 +498,30 @@ where
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+/// The `obd` line of the command list, in a build with the reader only
+/// (ADR-016 decision 1).
+#[cfg(feature = "obd")]
+macro_rules! obd_help_line {
+    () => {
+        "  obd        Read a vehicle's OBD-II through a USB adapter (see `help obd`)\n"
+    };
+}
+#[cfg(not(feature = "obd"))]
+macro_rules! obd_help_line {
+    () => {
+        ""
+    };
+}
+
 fn main_help() -> &'static str {
-    "Remote shell control service for Linux devices\n\n\
+    concat!(
+        "Remote shell control service for Linux devices\n\n\
 Usage: sctl [COMMAND] [OPTIONS]\n\n\
-Commands:\n  serve      Run the HTTP/WS server (default when no subcommand is given)\n  supervise  Start and monitor the server process\n  upgrade    Upgrade this agent to a signed release (see `help upgrade`)\n  net        Network tools for runbooks: snmp, http, tcp (see `help net`)\n  obd        Read a vehicle's OBD-II through a USB adapter (see `help obd`)\n  help       Print this message or the help for a command\n\n\
+Commands:\n  serve      Run the HTTP/WS server (default when no subcommand is given)\n  supervise  Start and monitor the server process\n  upgrade    Upgrade this agent to a signed release (see `help upgrade`)\n  net        Network tools for runbooks: snmp, http, tcp (see `help net`)\n",
+        obd_help_line!(),
+        "  help       Print this message or the help for a command\n\n\
 Options:\n  -h, --help     Print help\n  -V, --version  Print version"
+    )
 }
 
 fn serve_help() -> &'static str {
@@ -1458,7 +1481,7 @@ fn create_private_dir(path: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod cli_tests {
-    use super::{parse_cli, parse_log_level, serve_help, Command};
+    use super::{main_help, parse_cli, parse_log_level, serve_help, Command};
     use tracing_subscriber::filter::LevelFilter;
 
     fn parse(args: &[&str]) -> Result<Command, String> {
@@ -1520,6 +1543,7 @@ mod cli_tests {
         assert!(parse(&["restart-apply", "--stage", dir]).is_err());
     }
 
+    #[cfg(feature = "obd")]
     #[test]
     fn obd_takes_the_rest_of_the_line() {
         assert_eq!(
@@ -1537,6 +1561,22 @@ mod cli_tests {
             parse(&["help", "obd"]),
             Ok(Command::PrintHelp(sctl::obd::help()))
         );
+        assert!(main_help().contains("\n  obd        Read a vehicle's OBD-II"));
+    }
+
+    /// A build without the reader (ADR-016 decision 1): `sctl obd` is an
+    /// unknown command, `help obd` an unknown topic, and the command list
+    /// names no `obd`.
+    #[cfg(not(feature = "obd"))]
+    #[test]
+    fn a_build_without_the_reader_knows_no_obd() {
+        assert!(parse(&["obd", "probe", "--link", "j1962"]).is_err());
+        assert!(parse(&["obd"]).is_err());
+        assert!(parse(&["help", "obd"]).is_err());
+        assert!(!main_help().contains("obd"), "{}", main_help());
+        assert!(!main_help().contains("OBD"), "{}", main_help());
+        assert!(main_help().contains("\n  net        Network tools"));
+        assert!(main_help().contains("\n  help       Print this message"));
     }
 
     #[test]

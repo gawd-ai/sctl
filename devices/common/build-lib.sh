@@ -90,16 +90,25 @@ setup_openwrt_target_env() {
     export "AR_${RUST_TARGET//-/_}=$toolchain/bin/$OPENWRT_TRIPLE-ar"
 }
 
+# build_cargo_release_build_std <manifest> [features]: the crate at
+# <manifest>, with --features only when features are given (the server's
+# `obd` on the builds that carry the vehicle reader, ADR-016 decision 1).
 build_cargo_release_build_std() {
     local manifest=$1
-    echo "building $(dirname "$manifest") for $RUST_TARGET"
+    local features=${2:-}
+    local feature_args=()
+    if [[ -n "$features" ]]; then
+        feature_args=(--features "$features")
+    fi
+    echo "building $(dirname "$manifest") for $RUST_TARGET${features:+ with features $features}"
     # panic_unwind must match the workspace profile's panic strategy
     # (default "unwind"); listing panic_abort here with an unwind profile
     # fails to link std's unwinder.
     cargo +nightly build -Z build-std=std,panic_unwind \
         --manifest-path "$manifest" \
         --release \
-        --target "$RUST_TARGET"
+        --target "$RUST_TARGET" \
+        ${feature_args[@]+"${feature_args[@]}"}
 }
 
 copy_and_gzip() {

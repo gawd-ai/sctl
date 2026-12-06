@@ -35,7 +35,9 @@ setup_openwrt_target_env
 
 mkdir -p "$ARTIFACT_DIR"
 
-build_cargo_release_build_std "$REPO_ROOT/server/Cargo.toml"
+# The server carries the vehicle reader (ADR-016 decision 1); the plugin
+# never does.
+build_cargo_release_build_std "$REPO_ROOT/server/Cargo.toml" obd
 build_cargo_release_build_std "$REPO_ROOT/drivers/sctl-comms-quectel/Cargo.toml"
 
 copy_and_gzip "$SERVER_SRC" "$SERVER_OUT" "$SERVER_GZ"

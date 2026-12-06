@@ -14,6 +14,11 @@ rust-version = "1.97"
 
 [features]
 default = []
+# The vehicle reader, `sctl obd` and its bench bridge (ADR-016 decision 1):
+# built into the mips_24kc device server only, the build the WE826 and the
+# XE300 run (devices/we826-qwd/build.sh, devices/xe300/build.sh). Every other
+# server, the relay's included, carries none of it.
+obd = []
 
 [dependencies]
 axum = { version = "0.8", features = ["ws", "multipart"] }

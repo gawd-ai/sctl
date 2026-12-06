@@ -26,6 +26,15 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # The vehicle reader is a feature only the mips_24kc device server is
+      # built with (ADR-016 decision 1): lint and test the server crate once
+      # more with it, so neither mode can rot unseen.
+      - run: cargo clippy -p sctl --all-targets --features obd -- -D warnings
+      - run: cargo test -p sctl --features obd
+      # A default build carries no reader: the release x86_64 server's help
+      # lists no `obd` and the binary holds none of the reader's strings.
+      - name: No reader in a default build
+        run: scripts/check-no-reader.sh
       # Every .route() registered in server/src/main.rs and
       # server/src/tunnel/relay.rs must have a matching ### `METHOD /path`
       # heading in docs/http-api.md (and no heading may document a route
