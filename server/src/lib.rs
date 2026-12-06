@@ -12,6 +12,7 @@
 //! - `gawdxfer` — chunked file transfer
 //! - `file_access`: the one gate before a file's content is read
 //! - `supervise`: background loops that survive their own panics
+//! - `obd`: `sctl obd`, a vehicle's OBD-II through a USB adapter (ADR-015)
 
 /// Full version: `<cargo-version>.<git-commit-count>`. Bumps on every commit
 /// so a fresh binary is never mistaken for an older one.
@@ -30,6 +31,7 @@ pub mod infra;
 pub mod lte_watchdog;
 pub mod net_tools;
 pub mod netwatch;
+pub mod obd;
 pub mod pin_store;
 pub mod platform;
 pub mod routes;
