@@ -608,9 +608,20 @@ pub fn take_lock(stage: &Path) -> Option<std::fs::File> {
     (rc == 0).then_some(file)
 }
 
-/// Whether the stage's lock is free (the helper is not running).
+/// Whether the stage's lock is free (the helper is not running): no lock
+/// file, or one no process holds. Looking never creates the file: the agent
+/// looks while an upgrade is in flight, and on `ramboot` in the boot cache.
 pub fn lock_is_free(stage: &Path) -> bool {
-    take_lock(stage).is_some()
+    use std::os::unix::io::AsRawFd;
+    let file = match std::fs::File::open(stage.join("lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        // A lock that cannot be read cannot be shown free.
+        Err(_) => return false,
+    };
+    // SAFETY: flock on a file descriptor we own; the lock goes with it.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    rc == 0
 }
 
 /// `sctl upgrade-apply --stage <dir>`: the process entry. Exit 0 on `ok`,
@@ -1050,6 +1061,22 @@ mod tests {
         assert!(!lock_is_free(&dir));
         drop(held);
         assert!(lock_is_free(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Looking at a lock never makes one: a stage with no lock file is
+    /// free, and is left with none. The agent looks at stages, and on
+    /// `ramboot` at the boot cache, while an upgrade is in flight.
+    #[test]
+    fn looking_at_a_lock_never_creates_it() {
+        let dir = std::env::temp_dir().join(format!("sctl-apply-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(lock_is_free(&dir));
+        assert!(!dir.join("lock").exists());
+        // Nor does it under a directory that is not there.
+        assert!(lock_is_free(&dir.join("gone")));
+        assert!(!dir.join("gone").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

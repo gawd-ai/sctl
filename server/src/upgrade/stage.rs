@@ -313,15 +313,45 @@ fn ramboot_cache_dir(install: &InstallInfo) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/sctl/cache"))
 }
 
-/// Whether a helper holds the lock of the upgrade to `version`: the lock in
-/// that version's stage, and on `ramboot` also the one in the boot cache
-/// itself, where the helper of an agent before ADR-016 took it (its stage
-/// was the cache). A stage that is not there holds no lock: a reboot
-/// empties `/tmp`, while the state on flash may still say `applying`.
-pub fn helper_holds_lock(install: Option<&InstallInfo>, state_dir: &str, version: &str) -> bool {
+/// The first release whose `ramboot` helper takes its lock in its own stage
+/// (ADR-016 decision 10). The helper is a copy of the agent that staged, so
+/// an upgrade from a version below it has its helper's lock in the boot
+/// cache itself.
+const OWN_STAGE_FROM: &str = "0.6.15";
+
+/// Whether the helper of an upgrade from `from_version` took its lock in a
+/// `ramboot` unit's boot cache: from a version below 0.6.15, or one the
+/// state does not name or that does not parse.
+fn helper_locks_the_cache(from_version: Option<&str>) -> bool {
+    match (
+        from_version.and_then(Version::parse),
+        Version::parse(OWN_STAGE_FROM),
+    ) {
+        (Some(from), Some(own)) => from < own,
+        _ => true,
+    }
+}
+
+/// Whether a helper holds the lock of the upgrade from `from_version` to
+/// `version`: the lock in that version's stage, and on `ramboot`, for an
+/// upgrade from a version below 0.6.15, the one in the boot cache itself,
+/// where that version's helper took it (its stage was the cache). The state
+/// records `from_version`, so an upgrade from 0.6.15 on never looks there. A
+/// stage that is not there holds no lock: a reboot empties `/tmp`, while the
+/// state on flash may still say `applying`.
+pub fn helper_holds_lock(
+    install: Option<&InstallInfo>,
+    state_dir: &str,
+    from_version: Option<&str>,
+    version: &str,
+) -> bool {
     let held = |dir: &Path| dir.is_dir() && !super::apply::lock_is_free(dir);
     held(&stage_dir_of(install, state_dir, version))
-        || install.is_some_and(|i| i.layout == Layout::Ramboot && held(&ramboot_cache_dir(i)))
+        || install.is_some_and(|i| {
+            i.layout == Layout::Ramboot
+                && helper_locks_the_cache(from_version)
+                && held(&ramboot_cache_dir(i))
+        })
 }
 
 /// The upgrade whose helper is at work on this unit, read from disk: the
@@ -337,12 +367,23 @@ pub fn helper_at_work(
     if !on_disk.in_flight() {
         return None;
     }
-    helper_holds_lock(install, state_dir, on_disk.to_version.as_deref()?).then_some(on_disk)
+    helper_holds_lock(
+        install,
+        state_dir,
+        on_disk.from_version.as_deref(),
+        on_disk.to_version.as_deref()?,
+    )
+    .then_some(on_disk)
 }
 
 /// What the stage of an agent before ADR-016 left in a `ramboot` unit's
 /// boot cache, beside the payloads: its helper's copy of the binary, its
-/// plan, its log, the `ramboot.conf` it staged and its lock.
+/// plan, its log, the `ramboot.conf` it staged and its lock. The sweep stays
+/// in every release: it is the only cleanup of a stage an agent before
+/// 0.6.15 left, which `/tmp` keeps until the next reboot, it costs five
+/// unlinks per request, and it touches only names the boot fetcher never
+/// reads. The state of the request it runs for no longer names the
+/// previous upgrade's `from_version`, which would bound it.
 const LEGACY_RAMBOOT_STAGE: [&str; 5] = ["helper", "plan.json", "log", "ramboot.conf.new", "lock"];
 
 /// Remove every other version's stage directory (their downloads, helper
@@ -2020,6 +2061,48 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(unit.handle.current().phase, Phase::Done);
+    }
+
+    /// The helper of an upgrade from a version below 0.6.15 took its lock in
+    /// a `ramboot` unit's boot cache; from 0.6.15 on, in its own stage. The
+    /// state records `from_version`, so the cache is looked at only for the
+    /// first, and looking makes no lock file there.
+    #[test]
+    fn the_boot_caches_lock_is_looked_at_only_for_an_upgrade_from_before_0_6_15() {
+        let dir = std::env::temp_dir().join(format!("sctl-cache-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut install = InstallInfo::defaults(Layout::Ramboot, TARGET);
+        install.cache_dir = Some(cache.clone());
+        let state_dir = dir.join("state").display().to_string();
+        let holds = |from: Option<&str>| helper_holds_lock(Some(&install), &state_dir, from, TO);
+
+        assert!(!holds(Some("0.6.14.354")));
+        assert!(!cache.join("lock").exists(), "looking made no lock file");
+
+        let lock = crate::upgrade::apply::take_lock(&cache).unwrap();
+        assert!(
+            holds(Some("0.6.14.354")),
+            "an old helper at work in the cache"
+        );
+        assert!(holds(None), "a state that names no version: looked at");
+        assert!(holds(Some("not a version")));
+        assert!(
+            !holds(Some("0.6.15.1")),
+            "from 0.6.15 on, never the cache's"
+        );
+        assert!(!holds(Some("0.6.16")));
+        drop(lock);
+
+        // The version's own stage, whatever the version it is from.
+        let stage = stage_dir_of(Some(&install), &state_dir, TO);
+        std::fs::create_dir_all(&stage).unwrap();
+        let lock = crate::upgrade::apply::take_lock(&stage).unwrap();
+        assert!(holds(Some("0.6.15.1")));
+        assert!(holds(Some("0.6.14.354")));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

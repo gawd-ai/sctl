@@ -457,15 +457,17 @@ finished state (the fleet does not need it; it is for a person at the box).
    `applying` and, when the helper writes `done`, reports that (the state file
    is watched, not polled: the helper touches it, the agent's watcher wakes).
    It looks for the helper's lock in the stage the upgrade route names: on
-   `ramboot` under the boot cache, and in the cache itself, where the helper
-   of an agent before 0.6.15 takes it; a stage that is not there, as after a
+   `ramboot` under the boot cache, and, for an upgrade from a version below
+   0.6.15 (the state's `from_version`), in the cache itself, where that
+   version's helper takes it; a stage that is not there, as after a
    reboot emptied `/tmp`, holds no lock, and the state is settled by the
    running version. An old agent that starts after a rollback finds
    `rolled_back` and reports it. Whatever it finds, it reports on every
    connection until `DELETE /api/upgrade` or the next request.
 
 One upgrade at a time: the stage directory holds a `lock` (flock) taken by
-both the agent and the helper. A crashed helper leaves the lock free and
+both the agent and the helper. Looking at a lock never creates its file
+(0.6.15). A crashed helper leaves the lock free and
 `state.json` at `applying`; the next request clears it as `not_applied:
 helper_lost` before it starts. A stage directory that is not there holds no
 lock: a ramboot unit's reboot empties its stage with `/tmp`.

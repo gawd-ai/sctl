@@ -44,7 +44,8 @@ pub fn reconcile(
     match state.phase {
         Phase::Applying => {
             let version = state.to_version.as_deref().unwrap_or_default();
-            if super::stage::helper_holds_lock(install, state_dir, version) {
+            let from = state.from_version.as_deref();
+            if super::stage::helper_holds_lock(install, state_dir, from, version) {
                 info!("upgrade: the helper is still at it; watching its outcome");
                 return true;
             }

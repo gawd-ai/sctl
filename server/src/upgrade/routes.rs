@@ -119,6 +119,7 @@ pub async fn post_upgrade(
         let helper_at_work = stage::helper_holds_lock(
             ctx.install.as_ref(),
             &ctx.state_dir,
+            current.from_version.as_deref(),
             current.to_version.as_deref().unwrap_or(""),
         );
         if current.phase == Phase::Applying && !helper_at_work {
