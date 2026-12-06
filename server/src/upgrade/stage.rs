@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use super::fetch::{Fetcher, Target};
 use super::install::{InstallInfo, Layout};
 use super::manifest::{ArtifactFile, Manifest, MAX_MANIFEST_BYTES};
-use super::state::{Handle, Phase, UpgradeState};
+use super::state::{Handle, Outcome, Phase, UpgradeState};
 use super::version::Version;
 use super::{Reason, Refusal, TARGET};
 
@@ -345,13 +345,27 @@ pub fn helper_holds_lock(
     from_version: Option<&str>,
     version: &str,
 ) -> bool {
+    held_lock(install, state_dir, from_version, version).is_some()
+}
+
+/// The directory whose lock a helper of the upgrade from `from_version` to
+/// `version` holds, looked for where [`helper_holds_lock`] looks; `None`
+/// when no helper holds one.
+pub fn held_lock(
+    install: Option<&InstallInfo>,
+    state_dir: &str,
+    from_version: Option<&str>,
+    version: &str,
+) -> Option<PathBuf> {
     let held = |dir: &Path| dir.is_dir() && !super::apply::lock_is_free(dir);
-    held(&stage_dir_of(install, state_dir, version))
-        || install.is_some_and(|i| {
-            i.layout == Layout::Ramboot
-                && helper_locks_the_cache(from_version)
-                && held(&ramboot_cache_dir(i))
-        })
+    let stage = stage_dir_of(install, state_dir, version);
+    if held(&stage) {
+        return Some(stage);
+    }
+    install
+        .filter(|i| i.layout == Layout::Ramboot && helper_locks_the_cache(from_version))
+        .map(ramboot_cache_dir)
+        .filter(|cache| held(cache))
 }
 
 /// The upgrade whose helper is at work on this unit, read from disk: the
@@ -411,11 +425,22 @@ fn sweep_other_stages(install: &InstallInfo, keep: &Path) {
     if install.layout != Layout::Ramboot {
         return;
     }
+    remove_legacy_stage(install, None);
+}
+
+/// On `ramboot`, what the stage of an agent before ADR-016 left in the boot
+/// cache itself ([`LEGACY_RAMBOOT_STAGE`]), but `keep`, once no helper
+/// holds the cache's lock. Only those names: never a payload, never a name
+/// the boot fetcher reads.
+fn remove_legacy_stage(install: &InstallInfo, keep: Option<&str>) {
     let cache = ramboot_cache_dir(install);
     if !cache.is_dir() || !super::apply::lock_is_free(&cache) {
         return;
     }
     for name in LEGACY_RAMBOOT_STAGE {
+        if keep == Some(name) {
+            continue;
+        }
         let path = cache.join(name);
         match std::fs::remove_file(&path) {
             Ok(()) => info!(
@@ -425,6 +450,104 @@ fn sweep_other_stages(install: &InstallInfo, keep: &Path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => warn!("upgrade: could not remove {}: {e}", path.display()),
         }
+    }
+}
+
+/// Whether the stage of a settled upgrade is removed once its helper is
+/// gone: on `ramboot`, where the stage is in RAM (`/tmp`) and holds the
+/// helper's copy of the agent until a reboot or the next request's sweep.
+/// Elsewhere the stage is on persistent storage and stays until the next
+/// request's sweep, as before: a rolled-back version's downloads there
+/// serve a retry with nothing to fetch.
+pub fn drops_settled_stages(install: Option<&InstallInfo>) -> bool {
+    install.is_some_and(|i| i.layout == Layout::Ramboot)
+}
+
+/// Whether a settled state's upgrade reached its helper, read from the
+/// state alone: `ok`, `rolled_back` and `needs_hands` are a hand-off's
+/// outcomes only. A `not_applied` may be a cut download, whose stage is
+/// kept to resume; the process that saw the upgrade `applying` (the
+/// watcher, the start that settles a lost helper) knows it reached the
+/// helper and removes its stage whatever the outcome.
+pub fn reached_the_helper(settled: &UpgradeState) -> bool {
+    settled.phase == Phase::Done
+        && matches!(
+            settled.outcome,
+            Some(Outcome::Ok | Outcome::RolledBack | Outcome::NeedsHands)
+        )
+}
+
+/// The name a `needs_hands` stage keeps: the helper's log, a few KB, the
+/// whole record of what the helper did for the person the outcome asks for
+/// (the state carries only its last KiB). The next request's sweep, the
+/// same version's next stage or a reboot removes it.
+const KEPT_FOR_HANDS: &str = "log";
+
+/// On `ramboot`, the stage of a settled upgrade (`done`, its outcome final)
+/// removed whole once no helper holds its lock: the helper's copy of the
+/// agent, its plan, its log, the `ramboot.conf` it staged, its lock, and
+/// any file it staged that has no boot cache name; for an upgrade from a
+/// version below 0.6.15, what its helper left in the boot cache itself
+/// ([`LEGACY_RAMBOOT_STAGE`]). A `needs_hands` stage keeps its log
+/// ([`KEPT_FOR_HANDS`]). The cache's payloads and every name the boot
+/// fetcher reads are never touched. The caller says the upgrade reached
+/// its helper: a stage before the hand-off (a cut download) is kept to
+/// resume.
+pub fn remove_settled_stage(
+    install: Option<&InstallInfo>,
+    state_dir: &str,
+    settled: &UpgradeState,
+) {
+    let Some(i) = install.filter(|i| drops_settled_stages(Some(i))) else {
+        return;
+    };
+    let Some(version) = settled.to_version.as_deref() else {
+        return;
+    };
+    if settled.phase != Phase::Done {
+        return;
+    }
+    let from = settled.from_version.as_deref();
+    if helper_holds_lock(install, state_dir, from, version) {
+        info!("upgrade: a helper still holds the lock of {version}'s stage; kept");
+        return;
+    }
+    let keep = (settled.outcome == Some(Outcome::NeedsHands)).then_some(KEPT_FOR_HANDS);
+    let stage = stage_dir_of(install, state_dir, version);
+    match keep {
+        None => match std::fs::remove_dir_all(&stage) {
+            Ok(()) => info!(
+                "upgrade: removed the stage {} of the settled upgrade",
+                stage.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("upgrade: could not remove {}: {e}", stage.display()),
+        },
+        Some(kept) => {
+            if let Ok(entries) = std::fs::read_dir(&stage) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_str() == Some(kept) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let removed = if path.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    if let Err(e) = removed {
+                        warn!("upgrade: could not remove {}: {e}", path.display());
+                    }
+                }
+                info!(
+                    "upgrade: emptied the stage {} of the settled upgrade but its {kept}",
+                    stage.display()
+                );
+            }
+        }
+    }
+    if helper_locks_the_cache(from) {
+        remove_legacy_stage(i, keep);
     }
 }
 
@@ -759,8 +882,13 @@ pub async fn run(ctx: Context, req: Request, handle: Arc<Handle>) {
             // The helper's restart is to end this process. Where it did not
             // (ADR-016 decision 11), this agent still answers, and reports
             // what the helper writes: it watches the state file until the
-            // outcome is in.
-            tokio::spawn(super::watch::watch_until_done(handle));
+            // outcome is in, then removes a `ramboot` stage once the helper
+            // is gone.
+            tokio::spawn(super::watch::watch_until_done(
+                handle,
+                ctx.install.clone(),
+                ctx.state_dir.clone(),
+            ));
         }
         Err(refusal) => {
             warn!("upgrade: not applied: {refusal}");
@@ -1206,7 +1334,6 @@ pub fn spawn_helper(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upgrade::state::Outcome;
 
     #[test]
     fn rfc3339_parses_utc_offsets_and_fractions() {

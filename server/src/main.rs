@@ -892,7 +892,10 @@ async fn run_server(config_path: Option<&str>, skip_lock: bool) {
         config.server.state_dir(),
     ));
     // The helper's lock is looked for in the stage the upgrade route names
-    // (on `ramboot`, under the boot cache), where the helper takes it.
+    // (on `ramboot`, under the boot cache), where the helper takes it. On
+    // `ramboot` the stage of a settled upgrade is removed once no helper
+    // holds that lock: here at start, or by the watcher once the helper
+    // wrote its outcome and let go.
     let helper_working = sctl::upgrade::watch::reconcile(
         &upgrade,
         install.as_ref(),
@@ -900,7 +903,11 @@ async fn run_server(config_path: Option<&str>, skip_lock: bool) {
         VERSION,
     );
     if helper_working {
-        tokio::spawn(sctl::upgrade::watch::watch_until_done(upgrade.clone()));
+        tokio::spawn(sctl::upgrade::watch::watch_until_done(
+            upgrade.clone(),
+            install.clone(),
+            config.server.state_dir().to_string(),
+        ));
     }
 
     // Where its last restart on request stands (ADR-014): settled as this
