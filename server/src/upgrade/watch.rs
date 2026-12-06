@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use tracing::{info, warn};
 
-use super::apply::lock_is_free;
+use super::install::InstallInfo;
 use super::state::{Handle, Outcome, Phase};
 use super::Reason;
 
@@ -28,14 +28,23 @@ impl std::os::unix::io::AsRawFd for Watched {
 ///   writing an outcome. The running version says how it ended: the target
 ///   version running is `ok`, the old version running is `rolled_back`.
 /// - `applying` with the lock held: the helper is at it; the caller watches.
+///   The lock is looked for where the helper takes it, the stage the
+///   upgrade route names ([`super::stage::helper_holds_lock`]): on
+///   `ramboot`, in the boot cache's `stage/<version>/`.
 /// - `staging`: the agent restarted mid-stage; nothing moved.
 ///
 /// Returns whether the helper is still working.
-pub fn reconcile(handle: &Handle, stage_dir: &Path, running_version: &str) -> bool {
+pub fn reconcile(
+    handle: &Handle,
+    install: Option<&InstallInfo>,
+    state_dir: &str,
+    running_version: &str,
+) -> bool {
     let state = handle.current();
     match state.phase {
         Phase::Applying => {
-            if !lock_is_free(stage_dir) {
+            let version = state.to_version.as_deref().unwrap_or_default();
+            if super::stage::helper_holds_lock(install, state_dir, version) {
                 info!("upgrade: the helper is still at it; watching its outcome");
                 return true;
             }
@@ -177,21 +186,23 @@ mod tests {
     #[test]
     fn a_lost_helper_is_settled_by_the_running_version() {
         let (dir, handle) = bench("lost");
-        let stage = dir.join("upgrade").join("stage");
+        let state_dir = dir.to_str().unwrap();
+        std::fs::create_dir_all(dir.join("upgrade").join("stage").join("0.6.8.2")).unwrap();
+        let settle = |running: &str| reconcile(&handle, None, state_dir, running);
         handle.set(UpgradeState::staging(None, "0.6.7.1", "0.6.8.2").with_phase(Phase::Applying));
-        assert!(!reconcile(&handle, &stage, "0.6.8.2"));
+        assert!(!settle("0.6.8.2"));
         assert_eq!(handle.current().outcome, Some(Outcome::Ok));
 
         handle.set(UpgradeState::staging(None, "0.6.7.1", "0.6.8.2").with_phase(Phase::Applying));
-        assert!(!reconcile(&handle, &stage, "0.6.7.1"));
+        assert!(!settle("0.6.7.1"));
         assert_eq!(handle.current().outcome, Some(Outcome::RolledBack));
 
         handle.set(UpgradeState::staging(None, "0.6.7.1", "0.6.8.2").with_phase(Phase::Applying));
-        assert!(!reconcile(&handle, &stage, "0.5.0.0"));
+        assert!(!settle("0.5.0.0"));
         assert_eq!(handle.current().reason, Some(Reason::HelperLost));
 
         handle.set(UpgradeState::staging(None, "0.6.7.1", "0.6.8.2"));
-        assert!(!reconcile(&handle, &stage, "0.6.7.1"));
+        assert!(!settle("0.6.7.1"));
         assert_eq!(handle.current().reason, Some(Reason::HelperLost));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -199,11 +210,61 @@ mod tests {
     #[test]
     fn a_working_helper_is_left_alone() {
         let (dir, handle) = bench("alive");
-        let stage = dir.join("upgrade").join("stage");
+        let stage = dir.join("upgrade").join("stage").join("0.6.8.2");
+        std::fs::create_dir_all(&stage).unwrap();
         let _lock = crate::upgrade::apply::take_lock(&stage).unwrap();
         handle.set(UpgradeState::staging(None, "0.6.7.1", "0.6.8.2").with_phase(Phase::Applying));
-        assert!(reconcile(&handle, &stage, "0.6.8.2"));
+        assert!(reconcile(&handle, None, dir.to_str().unwrap(), "0.6.8.2"));
         assert_eq!(handle.current().phase, Phase::Applying);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A starting `ramboot` agent looks for the helper's lock where the
+    /// helper takes it, as the upgrade route does (ADR-016 decision 11):
+    /// the boot cache's `stage/<version>/`, and the cache itself, where the
+    /// helper of an agent before ADR-016 takes it. Not under the state
+    /// directory, where no `ramboot` helper ever held one; and a stage a
+    /// reboot emptied holds none, so the state on flash is settled, not
+    /// watched for good.
+    #[test]
+    fn a_ramboot_agent_finds_the_helpers_lock_where_the_helper_takes_it() {
+        use crate::upgrade::install::Layout;
+        let (dir, handle) = bench("ramboot");
+        let state_dir = dir.to_str().unwrap();
+        let mut install = InstallInfo::defaults(Layout::Ramboot, "mips_24kc");
+        let cache = dir.join("cache");
+        install.cache_dir = Some(cache.clone());
+        let stage = crate::upgrade::stage::stage_dir_of(Some(&install), state_dir, "0.6.8.2");
+        assert_eq!(stage, cache.join("stage").join("0.6.8.2"));
+        std::fs::create_dir_all(&stage).unwrap();
+        let applying =
+            || UpgradeState::staging(None, "0.6.7.1", "0.6.8.2").with_phase(Phase::Applying);
+
+        // The helper at work in the version's stage.
+        handle.set(applying());
+        let lock = crate::upgrade::apply::take_lock(&stage).unwrap();
+        assert!(reconcile(&handle, Some(&install), state_dir, "0.6.8.2"));
+        assert_eq!(handle.current().phase, Phase::Applying);
+        drop(lock);
+
+        // An earlier agent's helper, at work in the cache itself.
+        let lock = crate::upgrade::apply::take_lock(&cache).unwrap();
+        assert!(reconcile(&handle, Some(&install), state_dir, "0.6.8.2"));
+        drop(lock);
+
+        // A lock held under the state directory is no ramboot helper's.
+        let elsewhere = dir.join("upgrade").join("stage").join("0.6.8.2");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let lock = crate::upgrade::apply::take_lock(&elsewhere).unwrap();
+        assert!(!reconcile(&handle, Some(&install), state_dir, "0.6.8.2"));
+        assert_eq!(handle.current().outcome, Some(Outcome::Ok));
+        drop(lock);
+
+        // A reboot emptied `/tmp`: the state on flash is settled.
+        handle.set(applying());
+        std::fs::remove_dir_all(&cache).unwrap();
+        assert!(!reconcile(&handle, Some(&install), state_dir, "0.6.7.1"));
+        assert_eq!(handle.current().outcome, Some(Outcome::RolledBack));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

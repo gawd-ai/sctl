@@ -828,10 +828,14 @@ async fn run_server(config_path: Option<&str>, skip_lock: bool) {
     let upgrade = Arc::new(sctl::upgrade::state::Handle::open(
         config.server.state_dir(),
     ));
-    let upgrade_stage_dir = sctl::upgrade::state::upgrade_dir(config.server.state_dir())
-        .join("stage")
-        .join(upgrade.current().to_version.unwrap_or_default());
-    let helper_working = sctl::upgrade::watch::reconcile(&upgrade, &upgrade_stage_dir, VERSION);
+    // The helper's lock is looked for in the stage the upgrade route names
+    // (on `ramboot`, under the boot cache), where the helper takes it.
+    let helper_working = sctl::upgrade::watch::reconcile(
+        &upgrade,
+        install.as_ref(),
+        config.server.state_dir(),
+        VERSION,
+    );
     if helper_working {
         tokio::spawn(sctl::upgrade::watch::watch_until_done(upgrade.clone()));
     }
