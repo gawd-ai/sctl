@@ -183,6 +183,27 @@ one_of_each() {
         [ "$(cat "$DAEMON_PIDS" 2>/dev/null)" = "$daemons" ]
 }
 
+# A process no one reaps: $SH starts `sleep 1` in the background, writes its
+# pid to $1, then becomes $2 (sleep under another name), which never reaps it.
+# The child outlives the exec, so it is that parent's child and turns zombie
+# when it ends. (A `sleep 0` child was sometimes reaped by BusyBox ash before
+# the exec, about 1 run in 30, which left no zombie and failed the case.)
+# Sets ZOMBIE_PARENT; returns 1 when no zombie formed within 5 s.
+make_zombie() {
+    $SH -c "sleep 1 & echo \$! > $1; exec $2" &
+    ZOMBIE_PARENT=$!
+    tries=0
+    while [ "$tries" -lt 25 ]; do
+        z=$(cat "$1" 2>/dev/null)
+        if [ -n "$z" ] && [ "$(awk '{print $3}' "/proc/$z/stat" 2>/dev/null)" = Z ]; then
+            return 0
+        fi
+        sleep 0.2
+        tries=$((tries + 1))
+    done
+    return 1
+}
+
 state() {
     printf 'supervisors: %s; daemons: %s; supervisor pidfile: %s; daemon pidfile: %s; stderr: %s' \
         "$(pids_of "$T/rc.common" | tr '\n' ' ')" \
@@ -237,9 +258,7 @@ suite() {
     # A supervisor that cannot be ended, not even by KILL: a zombie no one
     # reaps, whose parent this test started. Its pidfile is kept, stop and
     # restart return 1 and say so, and nothing is started beside it.
-    $SH -c "sleep 0 & echo \$! > $SUP_PIDS; exec $T/sctl-daemon 30" &
-    ZOMBIE_PARENT=$!
-    sleep 1
+    make_zombie "$SUP_PIDS" "$T/sctl-daemon 30" || bad "the fixture's zombie supervisor formed" "$(state)"
     zombie=$(cat "$SUP_PIDS" 2>/dev/null)
     run_init "$SH" restart
     rc=$?
@@ -269,9 +288,7 @@ suite() {
     # beside it. A stop that ended the loop and not its daemon used to leave
     # the unit with no loop at all, and start refused while the daemon ran.
     $SH -c "$T/old-loop 60 </dev/null >/dev/null 2>&1 & echo \$! > $SUP_PIDS"
-    $SH -c "sleep 0 & echo \$! > $DAEMON_PIDS; exec $T/stuck-parent 60" &
-    ZOMBIE_PARENT=$!
-    sleep 1
+    make_zombie "$DAEMON_PIDS" "$T/stuck-parent 60" || bad "the fixture's zombie daemon formed" "$(state)"
     stuck=$(cat "$DAEMON_PIDS" 2>/dev/null)
     run_init "$SH" restart
     rc=$?
@@ -304,9 +321,7 @@ suite() {
 
     # The same process with no loop at all, as a stop leaves it: start
     # starts one supervisor, which waits for it.
-    $SH -c "sleep 0 & echo \$! > $DAEMON_PIDS; exec $T/stuck-parent 60" &
-    ZOMBIE_PARENT=$!
-    sleep 1
+    make_zombie "$DAEMON_PIDS" "$T/stuck-parent 60" || bad "the fixture's zombie daemon formed" "$(state)"
     stuck=$(cat "$DAEMON_PIDS" 2>/dev/null)
     run_init "$SH" start
     rc=$?
