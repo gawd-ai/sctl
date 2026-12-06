@@ -106,7 +106,8 @@ nor below 6 V. The protocol the car answered on is remembered in obd.link
 with the adapter's serial string and the VIN: a later run with that adapter
 asks the VIN first and sets the protocol (ATSPn) only when the adapter holds
 another; the protocol search (ATSP0) runs only without one. A CAN ERROR,
-BUS ERROR or BUFFER FULL ends the run.
+BUS ERROR or BUFFER FULL in an answer ends the run, whatever else the answer
+holds.
 
 Read only: the adapter is sent only its own setup and query commands from a
 fixed list, and the car only requests of services 01, 02, 03, 07, 09 and 0A.
@@ -1652,6 +1653,69 @@ mod tests {
             assert_eq!(requests(&lines), ["0902"], "{answer}");
             assert!(bench.pin().is_some(), "{answer}: the pin was dropped");
         }
+    }
+
+    /// A bus error word ends the run whatever else came in its answer:
+    /// data before or after it, another error word, or a line that does not
+    /// parse. Nothing in that answer is taken, no request follows it, and
+    /// no pin is written from it.
+    #[test]
+    fn a_bus_error_with_data_in_its_answer_ends_the_run() {
+        // After the vehicle answered in the run: bus_mismatch.
+        for answer in [
+            "41208002 0001\rCAN ERROR",
+            "41208002 0001\rBUFFER FULL",
+            "41 0X\rBUS ERROR",
+            "NO DATA\rCAN ERROR",
+        ] {
+            let bench = Bench::new();
+            let car = can_car(38_400).answer("0120", &[answer]);
+            let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+            assert_eq!(code, EXIT_FAILED, "{answer:?}: {v}");
+            assert_eq!(v["error"], json!("bus_mismatch"), "{answer:?}");
+            assert_eq!(requests(&lines), ["0100", "0120"], "{answer:?}");
+            assert_eq!(bench.pin(), None, "{answer:?}");
+        }
+        // As the run's first answer: no_car_answer, and no pin.
+        for (answer, error) in [
+            ("4100BE3EB813\rCAN ERROR", "can_error"),
+            ("SEARCHING...\r4100BE3EB813\rBUFFER FULL", "buffer_full"),
+            ("NO DATA\rCAN ERROR", "can_error"),
+        ] {
+            let bench = Bench::new();
+            let car = can_car(38_400).answer("0100", &[answer]);
+            let (v, code, lines) = bench.run(car, &Verb::Probe, None);
+            assert_eq!(code, EXIT_FAILED, "{answer:?}: {v}");
+            assert_eq!(v["error"], json!("no_car_answer"), "{answer:?}");
+            assert_eq!(v["detail"], json!({ "error": error }), "{answer:?}");
+            assert_eq!(requests(&lines), ["0100"], "{answer:?}");
+            assert_eq!(bench.pin(), None, "{answer:?}");
+        }
+        // A pinned run's VIN answer: no_car_answer, the pin kept.
+        let bench = Bench::new();
+        bench.pin_with(Protocol::P6, 38_400, SERIAL, Some(VIN));
+        for answer in [
+            "NO DATA\rCAN ERROR",
+            "014\r0:49020130465445\r1:53543056454830\r2:30303030303155\rBUFFER FULL",
+        ] {
+            let car = can_car(38_400)
+                .answer("ATDPN", &["6"])
+                .answer("0902", &[answer]);
+            let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+            assert_eq!(code, EXIT_FAILED, "{answer:?}: {v}");
+            assert_eq!(v["error"], json!("no_car_answer"), "{answer:?}");
+            assert_eq!(requests(&lines), ["0902"], "{answer:?}");
+            assert!(bench.pin().is_some(), "{answer:?}: the pin was dropped");
+        }
+        // A value whose answer carries data and a bus error: none of it is
+        // decoded, and the values read before it stay.
+        let car = can_car(38_400).answer("010C", &["410C1AF8\rCAN ERROR"]);
+        let (v, code, lines) = run_fake(car, &Verb::Read(vec![0x0D, 0x0C, 0x05]), None);
+        assert_eq!(code, EXIT_FAILED, "{v}");
+        assert_eq!(v["error"], json!("bus_mismatch"));
+        assert_eq!(requests(&lines).last(), Some(&"010C"));
+        assert_eq!(v["values"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(v["values"][0]["value"], json!(50.0));
     }
 
     /// Without --link or a link in [obd]: exit 2, link_required, before the

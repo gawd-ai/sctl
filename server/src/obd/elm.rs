@@ -121,6 +121,15 @@ impl ElmError {
         }
     }
 
+    /// A bus error: `CAN ERROR`, `BUS ERROR` or `BUFFER FULL`, which ends a
+    /// run (ADR-016 decision 6).
+    pub fn is_bus_error(&self) -> bool {
+        matches!(
+            self,
+            ElmError::CanError | ElmError::BusError | ElmError::BufferFull
+        )
+    }
+
     /// The closed code under `code` (the error word, or what failed in a
     /// garbled answer), for the JSON.
     pub fn detail(&self) -> Option<&'static str> {
@@ -279,7 +288,19 @@ impl Multi {
 /// length in three hex digits, then `0:`, `1:` ... lines, joined here by
 /// their indices. Error words are typed errors, never values; status lines
 /// (`SEARCHING...`, `BUS INIT: ...OK`) are dropped.
+///
+/// A bus error word anywhere in the answer is the answer, whatever else it
+/// holds (data, another error word, a line that does not parse): nothing in
+/// it is taken, and the run ends on it (ADR-016 decision 6). `BUFFER FULL`
+/// in particular follows the lines that fit in the adapter's buffer.
 pub fn messages(lines: &[String]) -> Result<Vec<Vec<u8>>, ElmError> {
+    if let Some(e) = lines
+        .iter()
+        .filter_map(|l| error_of(l))
+        .find(ElmError::is_bus_error)
+    {
+        return Err(e);
+    }
     let mut out = Vec::new();
     let mut error = None;
     let mut searching = false;
@@ -532,6 +553,33 @@ mod tests {
             let e = error_of(text).unwrap();
             assert_eq!((e.code(), e.detail()), (code, detail), "{text}");
             assert!(!format!("{e:?}").contains("94"), "{e:?}");
+        }
+    }
+
+    /// A bus error word is the answer whatever else the answer holds: data
+    /// before or after it, another error word, or a line that does not
+    /// parse (ADR-016 decision 6). Nothing in such an answer is taken.
+    #[test]
+    fn a_bus_error_word_is_the_answer_whatever_else_it_holds() {
+        for (text, error) in [
+            ("410D32\rCAN ERROR", ElmError::CanError),
+            ("410D32\rBUFFER FULL", ElmError::BufferFull),
+            ("BUS ERROR\r410D32", ElmError::BusError),
+            ("4100BE3EB813\rCAN ERROR", ElmError::CanError),
+            ("SEARCHING...\r4100BE3EB813\rCAN ERROR", ElmError::CanError),
+            ("NO DATA\rCAN ERROR", ElmError::CanError),
+            ("STOPPED\rBUFFER FULL", ElmError::BufferFull),
+            ("BUS BUSY\rBUS ERROR", ElmError::BusError),
+            ("41 0X\rBUS ERROR", ElmError::BusError),
+            ("1:53543056454830\rCAN ERROR", ElmError::CanError),
+            (
+                "014\r0:49020130465445\r1:53543056454830\rBUFFER FULL",
+                ElmError::BufferFull,
+            ),
+            // Several: the first.
+            ("CAN ERROR\rBUFFER FULL", ElmError::CanError),
+        ] {
+            assert_eq!(messages(&ls(text)), Err(error), "{text:?}");
         }
     }
 

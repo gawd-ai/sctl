@@ -162,17 +162,11 @@ impl Stop {
     }
 }
 
-/// A bus error: `CAN ERROR`, `BUS ERROR` or `BUFFER FULL`.
-pub fn is_bus_error(e: &ElmError) -> bool {
-    matches!(
-        e,
-        ElmError::CanError | ElmError::BusError | ElmError::BufferFull
-    )
-}
-
 /// The run's requests of the vehicle. The bus is known awake once one of
 /// them was answered; a bus error after that is [`Stop::BusMismatch`],
-/// before it [`Stop::NoCarAnswer`].
+/// before it [`Stop::NoCarAnswer`]. An answer holding a bus error word is
+/// that bus error whatever else it holds ([`super::elm::messages`]), so it
+/// is no answer: data that came with it does not make the bus known awake.
 pub struct Bus<'a, T: Transport> {
     pub elm: &'a mut Elm<T>,
     answered: bool,
@@ -199,7 +193,7 @@ impl<'a, T: Transport> Bus<'a, T> {
                 self.answered = true;
                 Ok(Ok(messages))
             }
-            Err(e) if is_bus_error(&e) => Err(if self.answered {
+            Err(e) if e.is_bus_error() => Err(if self.answered {
                 Stop::BusMismatch(e)
             } else {
                 Stop::NoCarAnswer(e)
