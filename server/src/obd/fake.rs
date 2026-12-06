@@ -28,6 +28,10 @@ pub struct FakeAdapter {
     max_packet: usize,
     current: Option<u32>,
     echo: bool,
+    /// Noise left in the adapter's line buffer by a line sent at the wrong
+    /// speed: the next line at the right speed arrives garbled and is
+    /// answered `?`, as a real adapter does.
+    garbled: bool,
     line: Vec<u8>,
     rx: VecDeque<u8>,
     seen: Arc<Mutex<Seen>>,
@@ -43,6 +47,7 @@ impl FakeAdapter {
             max_packet: 16,
             current: None,
             echo: true,
+            garbled: false,
             line: Vec::new(),
             rx: VecDeque::new(),
             seen: Arc::default(),
@@ -91,10 +96,15 @@ impl FakeAdapter {
             // At the wrong speed the adapter reads noise and answers it at
             // its own: noise here, and no prompt.
             self.rx.extend([0xF0, 0x0F, 0xFE, 0x80]);
+            self.garbled = true;
             return;
         }
         let echo = self.echo;
-        let answer = self.respond(line);
+        let answer = if std::mem::take(&mut self.garbled) {
+            "?".to_string()
+        } else {
+            self.respond(line)
+        };
         if echo {
             self.rx.extend(line.bytes());
             self.rx.push_back(b'\r');

@@ -448,7 +448,14 @@ fn connect<T: Transport>(
     for &baud in bauds {
         elm.ftdi().set_baud(baud)?;
         elm.drain();
-        match elm.reset() {
+        let mut answer = elm.reset();
+        if matches!(answer, Err(ElmError::Unknown)) {
+            // An ELM327 prompt at this speed, for a line that arrived
+            // garbled: a try at a wrong speed leaves noise in the adapter's
+            // line buffer. The `?` cleared it; ask once more.
+            answer = elm.reset();
+        }
+        match answer {
             Ok(Some(identity)) => return Ok((baud, identity)),
             Ok(None) => tried.push(json!({"baud": baud, "error": "not_elm327"})),
             Err(ElmError::Transport(e)) => return Err(ElmError::Transport(e)),
@@ -802,8 +809,10 @@ mod tests {
         let (v, code, lines) = run_fake(can_car(115_200), &Verb::Probe, None);
         assert_eq!(code, 0, "{v}");
         assert_eq!(v["baud"], json!(115_200));
-        // ATZ at 38400 first, unanswered, then at 115200.
-        assert_eq!(lines[..2], ["ATZ", "ATZ"]);
+        // ATZ at 38400 first, unanswered; at 115200 the line arrives with
+        // that try's noise before it and is answered `?`, so ATZ again.
+        assert_eq!(lines[..3], ["ATZ", "ATZ", "ATZ"]);
+        assert_eq!(lines[3], "ATE0");
 
         let (v, code, _) = run_fake(can_car(9600), &Verb::Probe, None);
         assert_eq!(code, 0, "{v}");
