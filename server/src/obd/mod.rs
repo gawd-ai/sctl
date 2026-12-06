@@ -479,7 +479,9 @@ fn run(verb: &Verb, options: &Options) -> (Value, i32) {
 }
 
 /// Find the adapter's speed: the first of `bauds` at which `ATZ` answers as
-/// an ELM327 before its prompt.
+/// an ELM327 before its prompt. At each speed the chip is set (which purges
+/// its buffers), then the flush line ends what the adapter's own line buffer
+/// holds, a wrong speed's noise, and then `ATZ` (ADR-016 decision 5.5).
 fn connect<T: Transport>(
     elm: &mut Elm<T>,
     bauds: &[u32],
@@ -489,17 +491,17 @@ fn connect<T: Transport>(
     for &baud in bauds {
         elm.ftdi().set_baud(baud)?;
         elm.drain();
-        let mut answer = elm.reset();
-        if matches!(answer, Err(ElmError::Unknown)) {
-            // An ELM327 prompt at this speed, for a line that arrived
-            // garbled: a try at a wrong speed leaves noise in the adapter's
-            // line buffer. The `?` cleared it; ask once more.
-            answer = elm.reset();
-        }
-        match answer {
+        elm.flush();
+        match elm.reset() {
             Ok(Some(identity)) => return Ok((baud, identity)),
             Ok(None) => tried.push(json!({"baud": baud, "error": "not_elm327"})),
             Err(ElmError::Transport(e)) => return Err(ElmError::Transport(e)),
+            Err(ElmError::Unknown) => {
+                // A prompt at this speed, and `?` for ATZ after the flush: a
+                // defect, said and never retried. The next speed is tried.
+                tracing::warn!(baud, "obd: the adapter refused ATZ after the flush line");
+                tried.push(json!({"baud": baud, "error": "unknown_command", "after_flush": true}));
+            }
             Err(e) => tried.push(json!({"baud": baud, "error": e.code()})),
         }
     }
@@ -774,8 +776,12 @@ mod tests {
             request: Duration::from_millis(40),
             search: Duration::from_millis(80),
             poll: Duration::from_millis(5),
+            flush: Duration::from_millis(40),
         }
     }
+
+    /// The flush line as the fake records it.
+    const FLUSH: &str = "\u{7f}\u{7f}";
 
     const FT_X: Chip = ftdi::CHIPS[4];
 
@@ -843,23 +849,28 @@ mod tests {
         }
         assert!(!supported.contains(&"A6".to_string()));
         assert_eq!(
-            lines[..7],
-            ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0", "ATI"]
+            lines[..8],
+            [FLUSH, "ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0", "ATI"]
         );
         // The bitmaps are followed only while each says the next exists.
         assert!(lines.contains(&"0140".to_string()));
         assert!(!lines.contains(&"0160".to_string()));
     }
 
+    /// The bench's `no_prompt` (a369ec6's test): a try at a wrong speed
+    /// leaves noise in the adapter's line buffer. The flush line ends it
+    /// with a line the adapter refuses, so the first ATZ at the right speed
+    /// answers, with no retry. Without the flush, that ATZ is refused and
+    /// the run fails.
     #[test]
     fn probe_finds_the_adapter_s_speed() {
         let (v, code, lines) = run_fake(can_car(115_200), &Verb::Probe, None);
         assert_eq!(code, 0, "{v}");
         assert_eq!(v["baud"], json!(115_200));
-        // ATZ at 38400 first, unanswered; at 115200 the line arrives with
-        // that try's noise before it and is answered `?`, so ATZ again.
-        assert_eq!(lines[..3], ["ATZ", "ATZ", "ATZ"]);
-        assert_eq!(lines[3], "ATE0");
+        // At 38400 the flush and ATZ are noise; at 115200 the flush takes
+        // the `?`, and ATZ answers at once.
+        assert_eq!(lines[..5], [FLUSH, "ATZ", FLUSH, "ATZ", "ATE0"]);
+        assert_eq!(v["tried"], Value::Null);
 
         let (v, code, _) = run_fake(can_car(9600), &Verb::Probe, None);
         assert_eq!(code, 0, "{v}");
@@ -867,8 +878,7 @@ mod tests {
 
         let (v, code, lines) = run_fake(can_car(115_200), &Verb::Probe, Some(115_200));
         assert_eq!(code, 0, "{v}");
-        assert_eq!(lines[0], "ATZ");
-        assert_eq!(lines[1], "ATE0");
+        assert_eq!(lines[..3], [FLUSH, "ATZ", "ATE0"]);
     }
 
     #[test]
@@ -876,9 +886,31 @@ mod tests {
         let (v, code, lines) = run_fake(can_car(57_600), &Verb::Probe, None);
         assert_eq!(code, 1);
         assert_eq!(v["error"], json!("no_prompt"));
-        assert_eq!(v["tried"].as_array().unwrap().len(), 3);
-        // Nothing but ATZ was sent while no speed answered.
-        assert_eq!(lines, ["ATZ", "ATZ", "ATZ"]);
+        assert_eq!(
+            v["tried"],
+            json!([
+                {"baud": 38_400, "error": "no_prompt"},
+                {"baud": 115_200, "error": "no_prompt"},
+                {"baud": 9600, "error": "no_prompt"}
+            ])
+        );
+        // Nothing but the flush and ATZ was sent while no speed answered.
+        assert_eq!(lines, [FLUSH, "ATZ", FLUSH, "ATZ", FLUSH, "ATZ"]);
+    }
+
+    /// A `?` for ATZ after the flush is a defect: said in `tried`, never
+    /// retried, and the next speed is tried.
+    #[test]
+    fn a_refused_atz_after_the_flush_is_not_retried() {
+        let car = can_car(38_400).answer("ATZ", &["?"]);
+        let (v, code, lines) = run_fake(car, &Verb::Probe, None);
+        assert_eq!(code, 1, "{v}");
+        assert_eq!(v["error"], json!("no_prompt"));
+        assert_eq!(
+            v["tried"][0],
+            json!({"baud": 38_400, "error": "unknown_command", "after_flush": true})
+        );
+        assert_eq!(lines, [FLUSH, "ATZ", FLUSH, "ATZ", FLUSH, "ATZ"]);
     }
 
     #[test]

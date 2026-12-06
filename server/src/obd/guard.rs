@@ -1,5 +1,5 @@
-//! The allow-list (ADR-015 decision 3): the only bytes that can reach the
-//! adapter.
+//! The allow-list (ADR-015 decision 3, its command list ADR-016
+//! decision 7's): the only bytes that can reach the adapter.
 //!
 //! A [`Command`] has private fields and only the constructors here, so the
 //! one function that writes to the adapter ([`super::ftdi::Ftdi::send`])
@@ -14,7 +14,71 @@
 /// on-board systems (`08`) and every manufacturer service are not here.
 pub const SERVICES: [u8; 6] = [0x01, 0x02, 0x03, 0x07, 0x09, 0x0A];
 
-/// The interface's own commands, the whole list.
+/// A protocol the pin sets by hand (ADR-016 decision 7): 1 to 9, the
+/// OBD-II car protocols, 7 and 9 (29-bit CAN) included. `A` (J1939) and
+/// the user protocols `B` and `C` are not here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    /// SAE J1850 PWM.
+    P1,
+    /// SAE J1850 VPW.
+    P2,
+    /// ISO 9141-2.
+    P3,
+    /// ISO 14230-4 KWP, 5 baud init.
+    P4,
+    /// ISO 14230-4 KWP, fast init.
+    P5,
+    /// ISO 15765-4 CAN, 11 bit, 500 kbit/s.
+    P6,
+    /// ISO 15765-4 CAN, 29 bit, 500 kbit/s.
+    P7,
+    /// ISO 15765-4 CAN, 11 bit, 250 kbit/s.
+    P8,
+    /// ISO 15765-4 CAN, 29 bit, 250 kbit/s.
+    P9,
+}
+
+impl Protocol {
+    pub const ALL: [Protocol; 9] = [
+        Protocol::P1,
+        Protocol::P2,
+        Protocol::P3,
+        Protocol::P4,
+        Protocol::P5,
+        Protocol::P6,
+        Protocol::P7,
+        Protocol::P8,
+        Protocol::P9,
+    ];
+
+    /// Its number, 1 to 9, as `ATDPN` and `ATSPn` write it.
+    pub fn number(self) -> u8 {
+        match self {
+            Protocol::P1 => 1,
+            Protocol::P2 => 2,
+            Protocol::P3 => 3,
+            Protocol::P4 => 4,
+            Protocol::P5 => 5,
+            Protocol::P6 => 6,
+            Protocol::P7 => 7,
+            Protocol::P8 => 8,
+            Protocol::P9 => 9,
+        }
+    }
+
+    pub fn from_number(n: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.number() == n)
+    }
+
+    /// The protocol an `ATDPN` digit names, when it is one of 1 to 9.
+    pub fn from_digit(digit: char) -> Option<Self> {
+        let n = u8::try_from(digit.to_digit(10)?).ok()?;
+        Self::from_number(n)
+    }
+}
+
+/// The interface's own commands, the whole list (ADR-016 decision 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
     /// `ATZ`: reset the interface.
@@ -37,10 +101,18 @@ pub enum At {
     Voltage,
     /// `ATDPN`: the protocol in use, by number.
     ProtocolNumber,
+    /// `ATSP1` to `ATSP9`: the protocol the pin names, set by hand (ADR-016
+    /// decision 7). The adapter saves it in its memory, so it is sent only
+    /// when the pin and the adapter differ.
+    ProtocolSet(Protocol),
+    /// The flush line (ADR-016 decision 7): two DEL bytes (`0x7F`), a line
+    /// the adapter refuses, sent before `ATZ` to end what its line buffer
+    /// holds. It reaches nothing beyond the adapter.
+    Flush,
 }
 
 impl At {
-    pub const ALL: [At; 10] = [
+    pub const ALL: [At; 20] = [
         At::Reset,
         At::EchoOff,
         At::LinefeedsOff,
@@ -51,6 +123,16 @@ impl At {
         At::Description,
         At::Voltage,
         At::ProtocolNumber,
+        At::ProtocolSet(Protocol::P1),
+        At::ProtocolSet(Protocol::P2),
+        At::ProtocolSet(Protocol::P3),
+        At::ProtocolSet(Protocol::P4),
+        At::ProtocolSet(Protocol::P5),
+        At::ProtocolSet(Protocol::P6),
+        At::ProtocolSet(Protocol::P7),
+        At::ProtocolSet(Protocol::P8),
+        At::ProtocolSet(Protocol::P9),
+        At::Flush,
     ];
 
     pub fn text(self) -> &'static str {
@@ -65,6 +147,18 @@ impl At {
             At::Description => "AT@1",
             At::Voltage => "ATRV",
             At::ProtocolNumber => "ATDPN",
+            At::ProtocolSet(p) => match p {
+                Protocol::P1 => "ATSP1",
+                Protocol::P2 => "ATSP2",
+                Protocol::P3 => "ATSP3",
+                Protocol::P4 => "ATSP4",
+                Protocol::P5 => "ATSP5",
+                Protocol::P6 => "ATSP6",
+                Protocol::P7 => "ATSP7",
+                Protocol::P8 => "ATSP8",
+                Protocol::P9 => "ATSP9",
+            },
+            At::Flush => "\u{7f}\u{7f}",
         }
     }
 }
@@ -307,20 +401,92 @@ mod tests {
         assert!(Command::request(0x09, &[]).is_err());
     }
 
+    /// ADR-016 decision 7, enumerated: kept, ATZ, ATE0, ATL0, ATS0, ATH0,
+    /// ATSP0, ATI, AT@1, ATRV and ATDPN; added, ATSP1 to ATSP9 and the
+    /// flush line. Nothing else.
     #[test]
-    fn the_at_list_is_exactly_the_fixed_list() {
+    fn the_at_list_is_exactly_adr_016_decision_7() {
         let texts: Vec<&str> = At::ALL.iter().map(|a| a.text()).collect();
         assert_eq!(
             texts,
-            ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0", "ATI", "AT@1", "ATRV", "ATDPN"]
+            [
+                "ATZ",
+                "ATE0",
+                "ATL0",
+                "ATS0",
+                "ATH0",
+                "ATSP0",
+                "ATI",
+                "AT@1",
+                "ATRV",
+                "ATDPN",
+                "ATSP1",
+                "ATSP2",
+                "ATSP3",
+                "ATSP4",
+                "ATSP5",
+                "ATSP6",
+                "ATSP7",
+                "ATSP8",
+                "ATSP9",
+                "\u{7f}\u{7f}"
+            ]
         );
-        // Nothing that changes headers, the protocol by hand, or sends raw
-        // frames is in it.
-        for forbidden in [
-            "ATSH7E0", "ATSP6", "ATH1", "ATMA", "ATCRA7E8", "ATWS", "ATD",
-        ] {
-            assert!(!is_allowed_text(forbidden), "{forbidden}");
+        let numbers: Vec<u8> = Protocol::ALL.iter().map(|p| p.number()).collect();
+        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        for p in Protocol::ALL {
+            assert_eq!(Protocol::from_number(p.number()), Some(p));
+            assert_eq!(At::ProtocolSet(p).text(), format!("ATSP{}", p.number()));
         }
+        for digit in ['0', 'A', 'a', 'B', 'C', 'Z'] {
+            assert_eq!(Protocol::from_digit(digit), None, "{digit}");
+        }
+        assert_eq!(Protocol::from_digit('7'), Some(Protocol::P7));
+        // Nothing that changes headers, sends raw frames, listens, writes the
+        // adapter's stored parameters, or sets J1939 or a user protocol.
+        for forbidden in [
+            "ATSH7E0",
+            "ATSPA",
+            "ATSPB",
+            "ATSPC",
+            "ATSP10",
+            "ATSPA6",
+            "ATTP6",
+            "ATH1",
+            "ATMA",
+            "ATCSM1",
+            "ATAMC",
+            "ATAMT",
+            "ATPP",
+            "AT@3",
+            "ATM1",
+            "ATCRA7E8",
+            "ATWS",
+            "ATD",
+            "\u{7f}",
+            "\u{7f}\u{7f}\u{7f}",
+            "",
+        ] {
+            assert!(!is_allowed_text(forbidden), "{forbidden:?}");
+        }
+    }
+
+    /// An ELM327 answers a lone carriage return by repeating its last
+    /// command, a request of the vehicle included: no command is one.
+    #[test]
+    fn no_command_s_wire_form_is_a_carriage_return_alone() {
+        let mut every: Vec<Command> = At::ALL.iter().map(|a| Command::at(*a)).collect();
+        every.extend((0..=255u8).map(Command::current));
+        every.extend(Codes::ALL.map(Command::codes));
+        every.push(Command::vin());
+        for command in every {
+            let wire = command.wire();
+            assert_ne!(wire, b"\r", "{command:?}");
+            assert!(wire.len() >= 3, "{command:?}");
+            assert_eq!(wire.last(), Some(&b'\r'));
+            assert!(!wire[..wire.len() - 1].contains(&b'\r'), "{command:?}");
+        }
+        assert_eq!(Command::at(At::Flush).wire(), [0x7F, 0x7F, b'\r']);
     }
 
     #[test]

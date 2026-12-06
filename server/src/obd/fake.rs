@@ -30,8 +30,12 @@ pub struct FakeAdapter {
     echo: bool,
     /// Noise left in the adapter's line buffer by a line sent at the wrong
     /// speed: the next line at the right speed arrives garbled and is
-    /// answered `?`, as a real adapter does.
+    /// answered `?`, as a real adapter does. That line, the flush line
+    /// among them, clears it.
     garbled: bool,
+    /// The last command the adapter took, which a lone carriage return
+    /// repeats.
+    last: Option<String>,
     line: Vec<u8>,
     rx: VecDeque<u8>,
     seen: Arc<Mutex<Seen>>,
@@ -48,6 +52,7 @@ impl FakeAdapter {
             current: None,
             echo: true,
             garbled: false,
+            last: None,
             line: Vec::new(),
             rx: VecDeque::new(),
             seen: Arc::default(),
@@ -67,26 +72,29 @@ impl FakeAdapter {
         self.seen.clone()
     }
 
+    /// The answer to `command`: the script's when it has one, else what an
+    /// ELM327 says to its setup, else `?` (the flush line included).
     fn respond(&mut self, command: &str) -> String {
         match command {
-            "ATZ" => {
-                self.echo = true;
-                return "\r\rELM327 v1.5".into();
-            }
-            "ATE0" => {
-                self.echo = false;
-                return "OK".into();
-            }
-            "ATL0" | "ATS0" | "ATH0" | "ATSP0" => return "OK".into(),
+            "ATZ" => self.echo = true,
+            "ATE0" => self.echo = false,
             _ => {}
         }
-        match self.script.get_mut(command) {
-            Some((answers, next)) => {
-                let i = (*next).min(answers.len() - 1);
-                *next += 1;
-                answers[i].clone()
+        if let Some((answers, next)) = self.script.get_mut(command) {
+            let i = (*next).min(answers.len() - 1);
+            *next += 1;
+            return answers[i].clone();
+        }
+        match command {
+            "ATZ" => "\r\rELM327 v1.5".into(),
+            "ATE0" | "ATL0" | "ATS0" | "ATH0" | "ATSP0" => "OK".into(),
+            c if c.len() == 5
+                && c.starts_with("ATSP")
+                && matches!(c.as_bytes()[4], b'1'..=b'9') =>
+            {
+                "OK".into()
             }
-            None => "?".into(),
+            _ => "?".into(),
         }
     }
 
@@ -99,12 +107,23 @@ impl FakeAdapter {
             self.garbled = true;
             return;
         }
+        // A lone carriage return repeats the last command, as an ELM327
+        // does, a request of the vehicle included. It is recorded above as
+        // an empty line, which no test allows.
+        let command = if line.is_empty() {
+            self.last.clone().unwrap_or_default()
+        } else {
+            line.to_string()
+        };
         let echo = self.echo;
         let answer = if std::mem::take(&mut self.garbled) {
             "?".to_string()
         } else {
-            self.respond(line)
+            self.respond(&command)
         };
+        if answer != "?" {
+            self.last = Some(command);
+        }
         if echo {
             self.rx.extend(line.bytes());
             self.rx.push_back(b'\r');
@@ -172,5 +191,42 @@ impl Transport for FakeAdapter {
 
     fn max_packet(&self) -> usize {
         self.max_packet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rx_text(fake: &mut FakeAdapter) -> String {
+        String::from_utf8_lossy(&fake.rx.drain(..).collect::<Vec<u8>>()).into_owned()
+    }
+
+    /// The fake behaves as an ELM327 where the reader's safety rests on it:
+    /// a lone carriage return repeats the last command (and is recorded),
+    /// a wrong speed leaves noise the next line pays for, and the flush line
+    /// is refused and clears it.
+    #[test]
+    fn the_fake_repeats_on_a_lone_carriage_return_and_keeps_a_wrong_speed_s_noise() {
+        let mut fake = FakeAdapter::new(38_400)
+            .answer("ATE0", &["OK"])
+            .answer("010D", &["410D32"]);
+        fake.current = Some(38_400);
+        fake.bulk_out(EP_OUT, b"ATE0\r010D\r", Duration::ZERO)
+            .unwrap();
+        let _ = rx_text(&mut fake);
+        fake.bulk_out(EP_OUT, b"\r", Duration::ZERO).unwrap();
+        assert_eq!(rx_text(&mut fake), "410D32\r\r>");
+        assert_eq!(fake.seen().lock().unwrap().lines, ["ATE0", "010D", ""]);
+
+        fake.current = Some(9600);
+        fake.bulk_out(EP_OUT, b"ATZ\r", Duration::ZERO).unwrap();
+        assert!(!rx_text(&mut fake).contains('>'));
+        fake.current = Some(38_400);
+        fake.bulk_out(EP_OUT, b"\x7f\x7f\r", Duration::ZERO)
+            .unwrap();
+        assert_eq!(rx_text(&mut fake), "?\r\r>");
+        fake.bulk_out(EP_OUT, b"ATZ\r", Duration::ZERO).unwrap();
+        assert!(rx_text(&mut fake).contains("ELM327"));
     }
 }

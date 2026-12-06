@@ -151,6 +151,8 @@ pub struct Timing {
     pub search: Duration,
     /// The longest one bulk read waits.
     pub poll: Duration,
+    /// The flush line's answer, read and dropped.
+    pub flush: Duration,
 }
 
 impl Default for Timing {
@@ -161,6 +163,7 @@ impl Default for Timing {
             request: Duration::from_secs(5),
             search: Duration::from_secs(15),
             poll: Duration::from_millis(250),
+            flush: Duration::from_millis(250),
         }
     }
 }
@@ -375,6 +378,16 @@ impl<T: Transport> Elm<T> {
                 _ => break,
             }
         }
+    }
+
+    /// The flush line (ADR-016 decision 5.5): what the adapter's line buffer
+    /// holds (a wrong speed's noise) ends with a line the adapter refuses,
+    /// and its answer is read to the prompt or `timing.flush` and dropped.
+    /// It replaces a lone carriage return, which an ELM327 answers by
+    /// repeating its last command; nothing reaches the vehicle.
+    pub fn flush(&mut self) {
+        let _ = self.exchange(&Command::at(At::Flush), self.timing.flush);
+        self.reader.clear();
     }
 
     /// Send `command` and read its answer to the prompt.
