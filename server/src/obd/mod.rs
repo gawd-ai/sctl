@@ -107,9 +107,10 @@ with the adapter's serial string and the VIN: a later run with that adapter
 asks the VIN first and sets the protocol by hand (ATSPn) only when the
 adapter does not hold it so (the run after a search, which leaves the
 adapter automatic, sends it once); the protocol search (ATSP0) runs only
-without a pin. A CAN ERROR,
-BUS ERROR or BUFFER FULL in an answer ends the run, whatever else the answer
-holds.
+without a pin. Only another VIN read whole drops the pin (vin_changed); an
+answer that holds none the agent can read whole ends the run vin_unread and
+keeps it. A CAN ERROR, BUS ERROR or BUFFER FULL in an answer ends the run,
+whatever else the answer holds.
 
 Read only: the adapter is sent only its own setup and query commands from a
 fixed list, and the car only requests of services 01, 02, 03, 07, 09 and 0A.
@@ -121,10 +122,10 @@ Output: one JSON object; its errors are codes, never the adapter's text.
 Exit 0 done; 1 failed (`error` says why: no_adapter, several_adapters,
 unsupported_chip, open_failed, claim_failed, no_prompt, setup_failed,
 voltage_unread, no_vehicle_power, no_car_answer, bus_mismatch, vin_changed,
-config_invalid, config_unreadable, lock_failed); 2 usage, link_required
-among it (no --link and no link in [obd]); 3 refused (`refused` is held or
-tty_held, another run or program holds the adapter, or unsupported_vehicle,
-above 18 V; nothing was sent to the car)."
+vin_unread, config_invalid, config_unreadable, lock_failed); 2 usage,
+link_required among it (no --link and no link in [obd]); 3 refused
+(`refused` is held or tty_held, another run or program holds the adapter,
+or unsupported_vehicle, above 18 V; nothing was sent to the car)."
 }
 
 /// What a run does.
@@ -935,7 +936,8 @@ fn drive<T: Transport>(
 
     let mut bus = Bus::new(elm);
     // A pinned run's first request is the VIN: another vehicle drops the
-    // pin and ends the run before any other request.
+    // pin and ends the run before any other request. Only a VIN read whole
+    // compares; an answer short of one keeps the pin.
     let mut vin = None;
     if let (true, Some(mine)) = (identified.pinned, mine.as_ref()) {
         let answer = bus.vin()?;
@@ -949,7 +951,11 @@ fn drive<T: Transport>(
                 );
                 return Err(Ended::Failed(
                     "vin_changed",
-                    json!("another vehicle answered than the one pinned with this adapter; nothing more was sent"),
+                    json!(if mine.vin.is_some() {
+                        "another vehicle answered than the one pinned with this adapter; nothing more was sent"
+                    } else {
+                        "the pin was taken from a vehicle that offers no VIN, and this one answered one; nothing more was sent"
+                    }),
                 ));
             }
             VinCheck::Unread => {
@@ -959,6 +965,9 @@ fn drive<T: Transport>(
                 };
                 return Err(Ended::Failed("no_car_answer", detail));
             }
+            VinCheck::Unreadable => {
+                return Err(Ended::Failed("vin_unread", vin_json(&answer)));
+            }
         }
         vin = Some(answer);
     }
@@ -967,21 +976,33 @@ fn drive<T: Transport>(
     let offered = supported(&mut bus)?;
     let (protocol, can, number) = protocol(bus.elm);
     out.insert("protocol".into(), protocol);
+    // probe answers the VIN; an unpinned read or dtc asks it only to pin,
+    // so only when ATDPN named a protocol a pin can hold.
     let vin = match vin {
-        Some(answer) => answer,
-        None => bus.vin()?,
+        Some(answer) => Some(answer),
+        None if *verb == Verb::Probe || number.is_some() => Some(bus.vin()?),
+        None => None,
     };
 
     // The pin: written only when a field changes.
     let before = pin.as_ref();
-    let next = match &mine {
-        Some(mine) if identified.pinned => Some(pin::Pin {
+    let next = match (&mine, number, &vin) {
+        (Some(mine), _, _) if identified.pinned => Some(pin::Pin {
             baud,
             ..mine.clone()
         }),
-        _ => number
-            .zip(safety::vin_to_pin(&vin))
-            .map(|(protocol, vin)| pin::Pin::new(baud, protocol, plan.adapter_serial.clone(), vin)),
+        (_, Some(protocol), Some(answer)) => {
+            // A vehicle that answered no VIN is pinned with none only when
+            // its 0900 bitmap says it does not offer 0902.
+            let offers = if safety::no_vin_offered(answer) {
+                bus.offers_vin()?
+            } else {
+                None
+            };
+            safety::vin_to_pin(answer, offers)
+                .map(|vin| pin::Pin::new(baud, protocol, plan.adapter_serial.clone(), vin))
+        }
+        _ => None,
     };
     let pin_state = match next {
         None => "not_written",
@@ -997,7 +1018,9 @@ fn drive<T: Transport>(
     match verb {
         Verb::Probe => {
             out.insert("supported".into(), hex_list(&offered));
-            out.insert("vin".into(), vin_json(&vin));
+            if let Some(vin) = &vin {
+                out.insert("vin".into(), vin_json(vin));
+            }
         }
         Verb::Read(list) => {
             let mut values = Vec::new();
@@ -1582,30 +1605,138 @@ mod tests {
         assert!(!v.to_string().contains("0FTEST"), "{v}");
     }
 
-    /// A vehicle that does not offer 0902 pins with no VIN, and matches only
-    /// a pin with none.
+    /// A vehicle that does not offer 0902 pins with no VIN only when its
+    /// 0900 bitmap says so, and then matches only a pin with none.
     #[test]
     fn a_vehicle_with_no_vin_pins_with_none() {
+        // 0900 offers 04, 06 and 0A, not 02.
+        const NO_VIN: &str = "490014400000";
         let bench = Bench::new();
-        let car = can_car(38_400).answer("0902", &["NO DATA"]);
-        let (v, code, _) = bench.run(car, &Verb::Probe, None);
+        let memory = fake::Memory::default();
+        let car = can_car(38_400)
+            .with_memory(&memory)
+            .answer("0902", &["NO DATA"])
+            .answer("0900", &[NO_VIN]);
+        let (v, code, lines) = bench.run(car, &Verb::Probe, None);
         assert_eq!(code, 0, "{v}");
         assert_eq!(v["vin"], json!({"error": "no_data"}));
+        assert_eq!(v["pin"], json!("written"));
         assert_eq!(bench.pin().unwrap().vin, None);
+        assert_eq!(count(&lines, "0900"), 1);
+        assert!(position(&lines, "0902") < position(&lines, "0900"));
 
+        // NO DATA alone, or a bitmap that offers 02, pins nothing.
+        for offered in ["NO DATA", "490054400000"] {
+            let other = Bench::new();
+            let car = can_car(38_400)
+                .answer("0902", &["NO DATA"])
+                .answer("0900", &[offered]);
+            let (v, code, _) = other.run(car, &Verb::Dtc, None);
+            assert_eq!(code, 0, "{offered}: {v}");
+            assert_eq!(v["pin"], json!("not_written"), "{offered}");
+            assert_eq!(other.pin(), None, "{offered}");
+        }
+
+        // The pinned run: NO DATA matches the pin with none, and 0900 is
+        // not asked again.
         let car = can_car(38_400)
-            .answer("ATDPN", &["6"])
+            .with_memory(&memory)
             .answer("0902", &["NO DATA"]);
-        let (v, code, _) = bench.run(car, &Verb::Dtc, None);
+        let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
         assert_eq!(code, 0, "{v}");
         assert_eq!(v["pinned"], json!(true));
+        assert_eq!(requests(&lines)[0], "0902");
+        assert_eq!(count(&lines, "0900"), 0);
 
-        // The same pin, and a vehicle that answers a VIN: another vehicle.
-        let car = can_car(38_400).answer("ATDPN", &["6"]);
+        // The same pin, and a vehicle that answers a VIN: the pin is
+        // dropped, and the answer says the pin held none.
+        let car = can_car(38_400).with_memory(&memory);
         let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
         assert_eq!(code, EXIT_FAILED, "{v}");
         assert_eq!(v["error"], json!("vin_changed"));
+        assert_eq!(v["pin"], json!("removed"));
+        assert!(v["detail"].as_str().unwrap().contains("no VIN"), "{v}");
         assert_eq!(requests(&lines), ["0902"]);
+        assert_eq!(bench.pin(), None);
+    }
+
+    /// The VIN as an older protocol sends it: five numbered messages.
+    const VIN_K_LINE: &str =
+        "49020100000030\r49020246544553\r49020354305645\r49020448303030\r49020530303031";
+    /// The same with its third message lost: 13 characters.
+    const VIN_MESSAGE_LOST: &str = "49020100000030\r49020246544553\r49020448303030\r49020530303031";
+
+    /// Only a VIN read whole is evidence of which vehicle answered
+    /// (ADR-016 decision 5.4). An answer holding none the agent can read
+    /// whole (a message or a frame lost, a refusal) pins nothing and drops
+    /// no pin: an unpinned run writes none, and the next run that reads the
+    /// VIN pins it with no vin_changed; a pinned run ends vin_unread and
+    /// keeps its pin, and the same vehicle's whole VIN after it uses it.
+    #[test]
+    fn a_vin_not_read_whole_pins_nothing_and_drops_nothing() {
+        let garbled = "014\r0:49020130465445\r2:30303030303155";
+        for answer in [VIN_MESSAGE_LOST, "7F0912", garbled] {
+            let bench = Bench::new();
+            let car = can_car(38_400).answer("0902", &[answer]);
+            let (v, code, _) = bench.run(car, &Verb::Probe, None);
+            assert_eq!(code, 0, "{answer:?}: {v}");
+            assert_eq!(v["pin"], json!("not_written"), "{answer:?}");
+            assert_eq!(bench.pin(), None, "{answer:?}");
+            let (v, code, _) = bench.run(can_car(38_400), &Verb::Dtc, None);
+            assert_eq!(code, 0, "{answer:?}: {v}");
+            assert_eq!(v["pin"], json!("written"), "{answer:?}");
+            assert_eq!(bench.pin().and_then(|p| p.vin).as_deref(), Some(VIN));
+        }
+
+        let bench = Bench::new();
+        bench.pin_with(Protocol::P6, 38_400, SERIAL, Some(VIN));
+        let pinned = bench.pin();
+        let set = || fake::Memory::holding(false, 6);
+        for (answer, detail) in [
+            (VIN_MESSAGE_LOST, json!({"error": "invalid"})),
+            ("7F0912", json!({"error": "absent"})),
+            (
+                garbled,
+                json!({"error": "garbled", "detail": "missing_frame"}),
+            ),
+        ] {
+            let car = can_car(38_400)
+                .with_memory(&set())
+                .answer("0902", &[answer]);
+            let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+            assert_eq!(code, EXIT_FAILED, "{answer:?}: {v}");
+            assert_eq!(v["error"], json!("vin_unread"), "{answer:?}");
+            assert_eq!(v["detail"], detail, "{answer:?}");
+            assert_eq!(requests(&lines), ["0902"], "{answer:?}");
+            assert_eq!(bench.pin(), pinned, "{answer:?}: the pin changed");
+            assert!(!v.to_string().contains("0FTE"), "{v}");
+        }
+        let car = can_car(38_400)
+            .with_memory(&set())
+            .answer("0902", &[VIN_K_LINE]);
+        let (v, code, _) = bench.run(car, &Verb::Dtc, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["pin"], json!("used"));
+    }
+
+    /// An unpinned read or dtc asks 0902 only to pin, so not when ATDPN
+    /// names no protocol a pin can hold; probe asks it, since it answers
+    /// the VIN.
+    #[test]
+    fn the_vin_is_asked_only_when_it_serves() {
+        for verb in [Verb::Read(vec![0x0D]), Verb::Dtc] {
+            let car = can_car(38_400).answer("ATDPN", &["A?"]);
+            let (v, code, lines) = run_fake(car, &verb, None);
+            assert_eq!(code, 0, "{verb:?}: {v}");
+            assert_eq!(count(&lines, "0902"), 0, "{verb:?}: {lines:?}");
+            assert_eq!(v["pin"], json!("not_written"), "{verb:?}");
+        }
+        let car = can_car(38_400).answer("ATDPN", &["A?"]);
+        let (v, code, lines) = run_fake(car, &Verb::Probe, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(count(&lines, "0902"), 1);
+        assert_eq!(v["vin"], json!(VIN));
+        assert_eq!(v["pin"], json!("not_written"));
     }
 
     /// The pin's speed is tried first, and a speed that changed is written.

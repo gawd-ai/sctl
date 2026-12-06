@@ -256,6 +256,19 @@ impl Command {
         }
     }
 
+    /// `09 00`: the vehicle information PIDs the vehicle offers, its
+    /// bitmap. Asked only to learn whether a vehicle that answered no VIN
+    /// offers `09 02` at all.
+    pub fn info_pids() -> Self {
+        Self {
+            kind: Kind::Request {
+                service: 0x09,
+                args: [0x00, 0],
+                len: 1,
+            },
+        }
+    }
+
     /// `03`, `07` or `0A`: stored, pending or permanent codes.
     pub fn codes(which: Codes) -> Self {
         Self {

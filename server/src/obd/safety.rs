@@ -208,41 +208,76 @@ impl<'a, T: Transport> Bus<'a, T> {
     pub fn vin(&mut self) -> Result<VinAnswer, Stop> {
         Ok(self.request(&Command::vin())?.map(|m| pids::vin(&m)))
     }
+
+    /// `0900`: whether the vehicle offers `0902`, by its bitmap. `None`
+    /// when no bitmap came: then nothing says.
+    pub fn offers_vin(&mut self) -> Result<Option<bool>, Stop> {
+        let Ok(messages) = self.request(&Command::info_pids())? else {
+            return Ok(None);
+        };
+        let bitmaps: Vec<&[u8]> = messages
+            .iter()
+            .filter(|m| m.len() >= 6 && m[0] == 0x49 && m[1] == 0x00)
+            .map(|m| &m[2..6])
+            .collect();
+        if bitmaps.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(bitmaps.iter().any(|bitmap| {
+            pids::supported(0x00, bitmap).contains(&0x02)
+        })))
+    }
 }
 
 /// An answer to `0902`.
 pub type VinAnswer = Result<Result<String, VinError>, ElmError>;
 
-/// What a pinned run's first answer says of its pin.
+/// What a pinned run's first answer says of its pin. Only a VIN read whole
+/// is evidence of which vehicle answered: nothing else drops a pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VinCheck {
     /// The pin's vehicle: the run goes on.
     Same,
-    /// Another vehicle: the pin is dropped and the run ends `vin_changed`.
+    /// A VIN read whole that is not the pin's, or one where the pin holds
+    /// none: the pin is dropped and the run ends `vin_changed`.
     Changed,
-    /// Nothing to compare (no answer): the run ends, the pin stays.
+    /// No answer (`NO DATA` against a pinned VIN included): nothing to
+    /// compare. The run ends `no_car_answer`, and the pin stays.
     Unread,
+    /// An answer holding no VIN the agent can read whole: a message or a
+    /// frame of it lost, or a refusal. Nothing to compare: the run ends
+    /// `vin_unread`, and the pin stays.
+    Unreadable,
+}
+
+/// Whether a `0902` answer is how a vehicle that does not offer it
+/// answers: `NO DATA`, or an answer with no `49 02` in it.
+pub fn no_vin_offered(answer: &VinAnswer) -> bool {
+    matches!(answer, Ok(Err(VinError::Absent)) | Err(ElmError::NoData))
 }
 
 /// Compare a pinned run's `0902` answer with the pin's VIN. A vehicle that
-/// does not offer `0902` (an answer with no VIN in it, or `NO DATA`)
-/// matches only a pin with none.
+/// does not offer `0902` matches only a pin with none, and a VIN read whole
+/// matches only its own.
 pub fn check_vin(pinned: Option<&str>, answer: &VinAnswer) -> VinCheck {
     match (answer, pinned) {
         (Ok(Ok(vin)), Some(pinned)) if vin == pinned => VinCheck::Same,
-        (Ok(Err(_)) | Err(ElmError::NoData), None) => VinCheck::Same,
-        (Ok(_), _) => VinCheck::Changed,
+        (Ok(Ok(_)), _) => VinCheck::Changed,
+        (answer, None) if no_vin_offered(answer) => VinCheck::Same,
+        (Ok(Err(_)) | Err(ElmError::Garbled(_)), _) => VinCheck::Unreadable,
         (Err(_), _) => VinCheck::Unread,
     }
 }
 
-/// The VIN a new pin holds: `Some(None)` for a vehicle that offers none,
-/// `None` when the answer does not say.
-pub fn vin_to_pin(answer: &VinAnswer) -> Option<Option<String>> {
-    match answer {
-        Ok(Ok(vin)) => Some(Some(vin.clone())),
-        Ok(Err(_)) | Err(ElmError::NoData) => Some(None),
-        Err(_) => None,
+/// The VIN a new pin holds: `Some(Some(vin))` for a VIN read whole;
+/// `Some(None)` for a vehicle that answered none and whose `0900` bitmap
+/// does not offer `02` (`offers`); `None` when the answers do not say, and
+/// nothing is pinned.
+pub fn vin_to_pin(answer: &VinAnswer, offers: Option<bool>) -> Option<Option<String>> {
+    match (answer, offers) {
+        (Ok(Ok(vin)), _) => Some(Some(vin.clone())),
+        (answer, Some(false)) if no_vin_offered(answer) => Some(None),
+        _ => None,
     }
 }
 
@@ -268,34 +303,59 @@ mod tests {
         }
     }
 
+    /// Only a VIN read whole compares: another drops the pin, and every
+    /// answer short of one (lost messages, a lost frame, a refusal) keeps
+    /// it. A vehicle with no VIN matches only a pin with none.
     #[test]
     fn a_pinned_vin_is_the_same_vehicle_another_or_unread() {
         let vin = || Ok(Ok("0FTEST0VEH0000001".to_string()));
         let other = || Ok(Ok("0FTEST0VEH0000002".to_string()));
-        let none: VinAnswer = Ok(Err(VinError::Absent));
+        let absent: VinAnswer = Ok(Err(VinError::Absent));
+        let invalid: VinAnswer = Ok(Err(VinError::Invalid { length: 13 }));
+        let garbled: VinAnswer = Err(ElmError::Garbled(Garbled::MissingFrame));
         let no_data: VinAnswer = Err(ElmError::NoData);
         let pinned = Some("0FTEST0VEH0000001");
         assert_eq!(check_vin(pinned, &vin()), VinCheck::Same);
         assert_eq!(check_vin(pinned, &other()), VinCheck::Changed);
-        assert_eq!(check_vin(pinned, &none), VinCheck::Changed);
-        assert_eq!(check_vin(pinned, &no_data), VinCheck::Unread);
-        assert_eq!(check_vin(None, &none), VinCheck::Same);
-        assert_eq!(check_vin(None, &no_data), VinCheck::Same);
         assert_eq!(check_vin(None, &vin()), VinCheck::Changed);
+        for short in [&absent, &invalid, &garbled] {
+            assert_eq!(check_vin(pinned, short), VinCheck::Unreadable, "{short:?}");
+        }
+        assert_eq!(check_vin(pinned, &no_data), VinCheck::Unread);
         assert_eq!(
             check_vin(pinned, &Err(ElmError::UnableToConnect)),
             VinCheck::Unread
         );
+        assert_eq!(check_vin(None, &absent), VinCheck::Same);
+        assert_eq!(check_vin(None, &no_data), VinCheck::Same);
+        assert_eq!(check_vin(None, &invalid), VinCheck::Unreadable);
+        assert_eq!(check_vin(None, &garbled), VinCheck::Unreadable);
         assert_eq!(
-            check_vin(None, &Err(ElmError::Garbled(Garbled::MissingFrame))),
+            check_vin(None, &Err(ElmError::UnableToConnect)),
             VinCheck::Unread
         );
-        assert_eq!(
-            vin_to_pin(&vin()),
-            Some(Some("0FTEST0VEH0000001".to_string()))
-        );
-        assert_eq!(vin_to_pin(&none), Some(None));
-        assert_eq!(vin_to_pin(&no_data), Some(None));
-        assert_eq!(vin_to_pin(&Err(ElmError::Stopped)), None);
+    }
+
+    /// A pin holds a VIN read whole, or none when the vehicle's 0900 bitmap
+    /// says it does not offer 02; anything else pins nothing.
+    #[test]
+    fn a_pin_s_vin_is_read_whole_or_offered_by_none() {
+        let vin: VinAnswer = Ok(Ok("0FTEST0VEH0000001".to_string()));
+        let absent: VinAnswer = Ok(Err(VinError::Absent));
+        let invalid: VinAnswer = Ok(Err(VinError::Invalid { length: 13 }));
+        let no_data: VinAnswer = Err(ElmError::NoData);
+        for offers in [None, Some(true), Some(false)] {
+            assert_eq!(
+                vin_to_pin(&vin, offers),
+                Some(Some("0FTEST0VEH0000001".to_string()))
+            );
+            assert_eq!(vin_to_pin(&invalid, offers), None, "{offers:?}");
+            assert_eq!(vin_to_pin(&Err(ElmError::Stopped), offers), None);
+        }
+        for answer in [&absent, &no_data] {
+            assert_eq!(vin_to_pin(answer, Some(false)), Some(None));
+            assert_eq!(vin_to_pin(answer, Some(true)), None);
+            assert_eq!(vin_to_pin(answer, None), None);
+        }
     }
 }
