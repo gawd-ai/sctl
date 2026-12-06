@@ -79,8 +79,11 @@ pub struct FakeAdapter {
     echo: bool,
     /// Noise left in the adapter's line buffer by a line sent at the wrong
     /// speed: the next line at the right speed arrives garbled and is
-    /// answered `?`, as a real adapter does. That line, the flush line
-    /// among them, clears it.
+    /// answered `?`, as the vLinker did on TRD-12's bench. That line, the
+    /// flush line among them, clears it. The flush line's own `?` is
+    /// modelled, not recorded: nothing here shows how an adapter treats DEL
+    /// (one that ignores it would read an empty line and repeat its last
+    /// command). TRD-13 section 5.2 checks it on hardware.
     garbled: bool,
     /// The last command the adapter took, which a lone carriage return
     /// repeats.

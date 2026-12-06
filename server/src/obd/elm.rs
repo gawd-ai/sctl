@@ -405,7 +405,9 @@ impl<T: Transport> Elm<T> {
     /// holds (a wrong speed's noise) ends with a line the adapter refuses,
     /// and its answer is read to the prompt or `timing.flush` and dropped.
     /// It replaces a lone carriage return, which an ELM327 answers by
-    /// repeating its last command; nothing reaches the vehicle.
+    /// repeating its last command; nothing reaches the vehicle, provided the
+    /// adapter refuses DEL rather than dropping it or erasing with it, which
+    /// is unverified on hardware until TRD-13 section 5.2's bench check.
     pub fn flush(&mut self) {
         let _ = self.exchange(&Command::at(At::Flush), self.timing.flush);
         self.reader.clear();

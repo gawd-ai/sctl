@@ -67,7 +67,7 @@ The relay does not change. The resident monitor is release 0.6.16 (section 8).
 ### 3.5 The flush replaces the retry (`obd/mod.rs`, `obd/fake.rs`)
 
 - `connect()` (`obd/mod.rs:442-474`): at each speed, `set_baud` (which purges the chip), then `flush()`, then `ATZ`. The block at `:451-457` goes. A `?` answering `ATZ` after a flush is a `tried[]` entry with `after_flush: true`, logged at warn, and the next speed is tried.
-- `obd/fake.rs` keeps a wrong-speed try's noise, answers the flush line `?` and clears its line buffer, as an ELM327 does. It answers a lone carriage return by repeating its last command and records it, so any path that sends one fails its test.
+- `obd/fake.rs` keeps a wrong-speed try's noise, answers the flush line `?` and clears its line buffer, as the build assumes an ELM327 does: no data sheet line or bench record in this repository shows how an adapter treats DEL, so section 5.2 checks it on hardware before the release. It answers a lone carriage return by repeating its last command and records it, so any path that sends one fails its test.
 - The test `a369ec6` added passes without the retry, and fails when the flush is removed.
 
 ### 3.6 The bridge (`a55f4f0`)
@@ -137,10 +137,11 @@ A restart that does not replace the agent (`needs_hands`) is tested in 3.8, neve
 ### 5.2 The reader
 
 1. `sctl obd probe` without `--link`: exit 2, nothing on the bus.
-2. `--link j1962`, ignition on: the flush, no `?`; the pin written; the second run sends one `ATSPn` (`ATDPN` read `A<n>` after the search) and the third none. With the adapter's power cycled: does `ATDPN` read the pin, and does the adapter honour the unsaved try-protocol form (ADR-016 section 7, question 3)?
-3. Ignition off, then a pinned `probe`: the answer a sleeping car gives to its first request (`NO DATA`, `CAN ERROR` or `UNABLE TO CONNECT`).
-4. `read` and `dtc` with the engine running, as TRD-12 section 6, with codes in place of text.
-5. The agent's tunnel and the modem on the same hub stay up through every run.
+2. **The flush line on hardware,** before the release, on the vLinker and on one clone, the adapter left powered between steps. Through the bridge (5.3) or a terminal: a vehicle request (`010D`), then the flush line; its answer must be `?`, not the request's answer. Then two `probe` runs back to back, the first ending on a vehicle request, with a CAN analyser on the port: no frame reaches the bus between the second run's start and its first request. Recorded here per adapter. Until it is, ADR-016 decision 5.5's safety is unverified on hardware.
+3. `--link j1962`, ignition on: the flush, no `?`; the pin written; the second run sends one `ATSPn` (`ATDPN` read `A<n>` after the search) and the third none. With the adapter's power cycled: does `ATDPN` read the pin, and does the adapter honour the unsaved try-protocol form (ADR-016 section 7, question 3)?
+4. Ignition off, then a pinned `probe`: the answer a sleeping car gives to its first request (`NO DATA`, `CAN ERROR` or `UNABLE TO CONNECT`).
+5. `read` and `dtc` with the engine running, as TRD-12 section 6, with codes in place of text.
+6. The agent's tunnel and the modem on the same hub stay up through every run.
 
 ### 5.3 The bridge
 
