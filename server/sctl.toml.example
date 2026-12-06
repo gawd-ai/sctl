@@ -148,6 +148,14 @@ level = "info"
 # trust_keys = []                  # Extra release signing public keys (64 hex characters each)
 #                                  # for a bench signing its own builds; never set in the fleet.
 
+# [obd]
+# The vehicle reader (ADR-016), in the mips_24kc device server only. Never
+# fails the agent: GET /api/info's obd group says why the reader is off.
+# link = "j1962"                   # Required, no default: a car's OBD-II port,
+#                                  # declared by a person who looked ("j1939" is not built)
+# adapter = "port:1-1.2"           # Optional: "serial:<chip serial>" or "port:<sysfs port path>";
+#                                  # absent, the one supported adapter is used
+
 # [gps]
 # GPS/location tracking through the active comms provider.
 # device = "/dev/ttyUSB2"          # Optional AT-port hint; [comms].device wins; autodetect preferred

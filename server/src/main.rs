@@ -678,6 +678,19 @@ async fn run_server(config_path: Option<&str>, skip_lock: bool) {
     // path as SCTL_AGENT_CONFIG, so its `sctl net` reads the same.
     sctl::net_tools::declare_agent(&config, Config::file_for(config_path));
 
+    // `[obd]` never stops the agent (ADR-016 decision 2): a section the
+    // reader cannot use is this one line, its reason and its field, never a
+    // value of it. `GET /api/info` answers the same in its `obd` group.
+    if let Some((off, field)) = config.obd_off() {
+        if off != "monitor_later" {
+            warn!(
+                off,
+                field = field.unwrap_or("none"),
+                "[obd] is set and the vehicle reader is off"
+            );
+        }
+    }
+
     // Acquire exclusive lock — prevents dual instances (e.g. upgrade race, cron watchdog).
     // Skipped when launched by supervisor (which holds its own lock).
     #[cfg(unix)]

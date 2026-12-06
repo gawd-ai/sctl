@@ -86,6 +86,12 @@ pub struct Config {
     /// Managed upgrades (`docs/upgrade.md`).
     #[serde(default)]
     pub upgrade: UpgradeConfig,
+    /// `[obd]`, the vehicle reader (ADR-016 decision 2), kept as the raw
+    /// value it is in every build: nothing in it can fail the load or add a
+    /// `validate()` error, so a wrong value never stops the agent or its
+    /// tunnel. [`Config::obd_off`] says what it asks for.
+    #[serde(default)]
+    pub obd: Option<toml::Value>,
 }
 
 /// `[upgrade]`: the box's own say over managed upgrades.
@@ -871,6 +877,7 @@ impl Config {
                 gps: None,
                 lte: None,
                 upgrade: UpgradeConfig::default(),
+                obd: None,
             }
         };
 
@@ -922,6 +929,26 @@ impl Config {
         Some(std::path::absolute(&file).unwrap_or(file))
     }
 
+    /// The state of `[obd]` (ADR-016 decision 2), for `GET /api/info` and
+    /// the start's log: the reason the reader is off and, for
+    /// `config_invalid`, the field. `not_built` in a build without the
+    /// reader; `monitor_later` for a usable section, which no monitor reads
+    /// in this release. None when the section is absent. Never an error.
+    pub fn obd_off(&self) -> Option<(&'static str, Option<&'static str>)> {
+        let section = self.obd.as_ref()?;
+        #[cfg(feature = "obd")]
+        let off = match crate::obd::config::judge(section) {
+            Ok(_) => (crate::obd::config::USABLE, None),
+            Err(off) => (off.reason(), off.field()),
+        };
+        #[cfg(not(feature = "obd"))]
+        let off = {
+            let _ = section;
+            ("not_built", None)
+        };
+        Some(off)
+    }
+
     /// Effective external comms provider. Hardware-backed GPS/LTE configs must
     /// declare `[comms]`; relay/VPS/server-only installs omit it.
     #[must_use]
@@ -967,6 +994,51 @@ mod tests {
         );
         assert!(Config::from_toml("[lte\n").is_none());
         assert!(Config::from_toml("[lte]\ninterface = 7\n").is_none());
+    }
+
+    /// `[obd]` never stops the agent (ADR-016 decision 2): any value in it
+    /// parses, adds no `validate()` error, and only says why the reader is
+    /// off. No section, no state.
+    #[test]
+    fn an_obd_section_never_fails_the_config() {
+        let sections = [
+            "[obd]\nlink = \"j1962\"\n",
+            "[obd]\nlink = \"j1962\"\nadapter = \"port:1-1.2\"\n",
+            "[obd]\nlink = \"j1962\"\nadapter = 6015\n",
+            "[obd]\nlink = \"j1939\"\n",
+            "[obd]\n",
+            "[obd]\nlink = [1, 2]\nunknown = { x = 1 }\n",
+            "obd = 5\n",
+        ];
+        for text in sections {
+            let config = Config::from_toml(text).expect(text);
+            assert!(config.obd.is_some(), "{text}");
+            assert!(config.validate().is_empty(), "{text}");
+            let off = config.obd_off().expect(text);
+            #[cfg(not(feature = "obd"))]
+            assert_eq!(off, ("not_built", None), "{text}");
+            #[cfg(feature = "obd")]
+            assert_ne!(off.0, "not_built", "{text}");
+        }
+        let none = Config::from_toml("").unwrap();
+        assert!(none.obd.is_none());
+        assert_eq!(none.obd_off(), None);
+    }
+
+    /// In the reader's build: the reasons a section is off, and the one a
+    /// usable section reports.
+    #[cfg(feature = "obd")]
+    #[test]
+    fn the_reader_s_build_judges_the_section() {
+        let off = |text: &str| Config::from_toml(text).unwrap().obd_off().unwrap();
+        assert_eq!(
+            off("[obd]\nlink = \"j1962\"\nadapter = 6015\n"),
+            ("config_invalid", Some("adapter"))
+        );
+        assert_eq!(off("[obd]\nlink = \"j1962\"\n"), ("monitor_later", None));
+        assert_eq!(off("[obd]\nlink = \"j1939\"\n"), ("link_not_built", None));
+        assert_eq!(off("[obd]\n"), ("config_invalid", Some("link")));
+        assert_eq!(off("obd = 5\n"), ("config_invalid", Some("obd")));
     }
 
     #[test]

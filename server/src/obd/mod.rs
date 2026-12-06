@@ -1,6 +1,7 @@
 //! `sctl obd`: a vehicle's OBD-II read through a USB adapter the agent
 //! drives itself (ADR-015, TRD-12).
 //!
+//! - [`config`]: what `[obd]` asks for (ADR-016 decision 2)
 //! - [`usbfs`]: the adapter found in sysfs and driven through usbfs ioctls
 //! - [`ftdi`]: the adapter's USB serial chip
 //! - [`elm`]: the ELM327 dialogue
@@ -12,6 +13,7 @@
 //! by another run or another program). Nothing listens.
 
 pub mod bridge;
+pub mod config;
 pub mod elm;
 #[cfg(test)]
 mod fake;
