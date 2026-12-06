@@ -213,6 +213,26 @@ impl<T: Transport> Ftdi<T> {
         Ok(())
     }
 
+    /// Write bytes as they come, for `sctl obd bridge` only: the transparent
+    /// bench bridge passes whatever its client sends, so this path is NOT
+    /// read only. Nothing else calls it; `send` stays the allow-list's path.
+    pub fn send_raw(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut sent = 0;
+        while sent < data.len() {
+            let n = self
+                .transport
+                .bulk_out(EP_OUT, &data[sent..], Duration::from_secs(1))?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "the adapter took no bytes",
+                ));
+            }
+            sent += n;
+        }
+        Ok(())
+    }
+
     /// One bulk IN transfer, its payload appended to `out`; the number of
     /// payload bytes.
     pub fn read(&mut self, out: &mut Vec<u8>, timeout: Duration) -> io::Result<usize> {
