@@ -104,8 +104,10 @@ then the voltage at the port read with ATRV, which the adapter answers
 itself. Above 18 V nothing is sent (a 24 V vehicle is not served on j1962),
 nor below 6 V. The protocol the car answered on is remembered in obd.link
 with the adapter's serial string and the VIN: a later run with that adapter
-asks the VIN first and sets the protocol (ATSPn) only when the adapter holds
-another; the protocol search (ATSP0) runs only without one. A CAN ERROR,
+asks the VIN first and sets the protocol by hand (ATSPn) only when the
+adapter does not hold it so (the run after a search, which leaves the
+adapter automatic, sends it once); the protocol search (ATSP0) runs only
+without a pin. A CAN ERROR,
 BUS ERROR or BUFFER FULL in an answer ends the run, whatever else the answer
 holds.
 
@@ -1063,7 +1065,8 @@ mod tests {
             .answer("0100", &["SEARCHING...\r4100BE3EB813", "4100BE3EB813"])
             .answer("0120", &["41208002 0001"])
             .answer("0140", &["414040000000"])
-            .answer("ATDPN", &["A6"])
+            // ATDPN reads the fake's memory of the protocol: A6 once the
+            // search found the car, 6 once ATSP6 set it.
             .answer(
                 "0902",
                 &["014\r0:49020130465445\r1:53543056454830\r2:30303030303155"],
@@ -1460,33 +1463,58 @@ mod tests {
         }
     }
 
-    /// A pin names its adapter and protocol: the second run sends no ATSPn
-    /// when ATDPN reads the pin, and no search; its first request is the
-    /// VIN.
+    /// The lines that set the adapter's protocol, ATSP0 or ATSPn.
+    fn protocol_sets(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| l.starts_with("ATSP"))
+            .collect()
+    }
+
+    /// Three runs in a row through one adapter, whose memory the fake keeps
+    /// (ADR-016 decisions 5.4 and 7). The search run sends ATSP0 and leaves
+    /// the adapter automatic (ATDPN reads A6), and pins 6. The next run is
+    /// pinned: an automatic protocol would search again on a failure, so it
+    /// sets 6 by hand, once. The run after sends neither: two writes of the
+    /// adapter's memory per vehicle, then none. Each pinned run's first
+    /// request is the VIN.
     #[test]
-    fn a_second_run_uses_the_pin_and_sends_no_atsp() {
+    fn the_adapter_s_protocol_is_set_twice_per_vehicle_then_never() {
         let bench = Bench::new();
-        let (v, code, _) = bench.run(can_car(38_400), &Verb::Dtc, None);
+        let memory = fake::Memory::default();
+        let pinned = pin::Pin::new(38_400, Protocol::P6, Some(SERIAL.into()), Some(VIN.into()));
+
+        let (v, code, lines) = bench.run(can_car(38_400).with_memory(&memory), &Verb::Dtc, None);
         assert_eq!(code, 0, "{v}");
-        assert_eq!(
-            bench.pin(),
-            Some(pin::Pin::new(
-                38_400,
-                Protocol::P6,
-                Some(SERIAL.into()),
-                Some(VIN.into())
-            ))
-        );
-        // The adapter kept the protocol: ATDPN reads 6, set by hand.
-        let car = can_car(38_400).answer("ATDPN", &["6"]);
-        let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
+        assert_eq!(v["pinned"], json!(false));
+        assert_eq!(protocol_sets(&lines), ["ATSP0"]);
+        assert_eq!(requests(&lines)[0], "0100");
+        assert_eq!(v["pin"], json!("written"));
+        assert_eq!(bench.pin().as_ref(), Some(&pinned));
+        assert_eq!(memory.reads(), "A6");
+
+        let (v, code, lines) = bench.run(can_car(38_400).with_memory(&memory), &Verb::Dtc, None);
         assert_eq!(code, 0, "{v}");
         assert_eq!(v["pinned"], json!(true));
-        assert_eq!(v["pin"], json!("used"));
-        assert!(!lines.iter().any(|l| l.starts_with("ATSP")), "{lines:?}");
+        assert_eq!(protocol_sets(&lines), ["ATSP6"]);
+        assert_eq!(v["protocol_set"], json!("6"));
+        assert!(position(&lines, "ATRV") < position(&lines, "ATDPN"));
+        assert!(position(&lines, "ATSP6") < position(&lines, "0902"));
         assert_eq!(requests(&lines)[0], "0902");
         assert_eq!(count(&lines, "0902"), 1);
-        assert!(position(&lines, "ATRV") < position(&lines, "ATDPN"));
+        assert_eq!(v["pin"], json!("used"));
+        assert_eq!(memory.reads(), "6");
+
+        let (v, code, lines) = bench.run(can_car(38_400).with_memory(&memory), &Verb::Dtc, None);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["pinned"], json!(true));
+        assert!(protocol_sets(&lines).is_empty(), "{lines:?}");
+        assert!(v.get("protocol_set").is_none(), "{v}");
+        assert_eq!(requests(&lines)[0], "0902");
+        assert_eq!(v["pin"], json!("used"));
+        assert_eq!(v["protocol"]["automatic"], json!(false));
+        assert_eq!(bench.pin().as_ref(), Some(&pinned));
     }
 
     /// ATSPn only when ATDPN reads another protocol than the pin, 7 and 9
@@ -1501,7 +1529,9 @@ mod tests {
             let bench = Bench::new();
             bench.pin_with(pinned, 38_400, SERIAL, Some(VIN));
             let after = pinned.number().to_string();
-            let car = can_car(38_400).answer("ATDPN", &[dpn, &after]);
+            let car = can_car(38_400)
+                .on_protocol(pinned.number())
+                .answer("ATDPN", &[dpn, &after]);
             let (v, code, lines) = bench.run(car, &Verb::Dtc, None);
             assert_eq!(code, 0, "{sent}: {v}");
             assert_eq!(count(&lines, sent), 1, "{lines:?}");

@@ -5,9 +5,10 @@
 //! adapter's own setup and before the first request of the vehicle: the
 //! declared link; the voltage at the port, read with `ATRV` (adapter-local);
 //! the remembered protocol when the pin names this adapter, `ATSPn` only
-//! when `ATDPN` reads another; with no usable pin, `ATSP0` once. [`Bus`]
-//! carries every request of the run after it, and ends the run at a bus
-//! error.
+//! when `ATDPN` does not read it set by hand (another, or found
+//! automatically as a search leaves it); with no usable pin, `ATSP0` once.
+//! [`Bus`] carries every request of the run after it, and ends the run at
+//! a bus error.
 
 use serde_json::Value;
 
@@ -32,7 +33,8 @@ pub struct Identified {
     /// The pin named this adapter, and the adapter runs its protocol: the
     /// run's first request of the vehicle is the VIN (`0902`).
     pub pinned: bool,
-    /// The protocol `ATSPn` set, when `ATDPN` read another than the pin.
+    /// The protocol `ATSPn` set, when `ATDPN` did not read the pin's set by
+    /// hand.
     pub set: Option<Protocol>,
 }
 
