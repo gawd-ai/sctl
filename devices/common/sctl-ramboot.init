@@ -11,6 +11,9 @@ PID_FILE=/var/run/sctl.pid
 SUP_PID_FILE=/var/run/sctl-supervisor.pid
 LOG_FILE=/tmp/sctl/ramboot.log
 RESPAWN_SECS=10
+# How long stop waits for each process to end on TERM before it sends KILL.
+SUP_STOP_SECS=5
+DAEMON_STOP_SECS=10
 EXTRA_COMMANDS="status"
 
 validate_ramboot() {
@@ -49,7 +52,7 @@ supervise_legacy() {
     local pid rc log_bytes
     while :; do
         # A crash loop appends wrapper output every RESPAWN_SECS with no rotation;
-        # days of that exhausts the shared /tmp tmpfs — cap at 256 KiB + one .old.
+        # days of that exhausts the shared /tmp tmpfs: cap at 256 KiB + one .old.
         if [ -f "$LOG_FILE" ]; then
             log_bytes=$(wc -c <"$LOG_FILE")
             if [ "$((${log_bytes:-0} + 0))" -gt 262144 ]; then
@@ -97,24 +100,45 @@ start_legacy() {
     echo "$!" > "$SUP_PID_FILE"
 }
 
-stop_legacy() {
-    local pid
-    # Supervisor first, so killing the daemon below cannot race a respawn.
-    if [ -r "$SUP_PID_FILE" ]; then
-        pid=$(cat "$SUP_PID_FILE" 2>/dev/null || true)
-        if [ -n "$pid" ]; then
-            kill "$pid" 2>/dev/null || true
-        fi
-        rm -f "$SUP_PID_FILE"
-    fi
-    [ -r "$PID_FILE" ] || return 0
-    pid=$(cat "$PID_FILE" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+# End the process a pidfile names and prove it gone before the pidfile goes:
+# TERM, up to $2 seconds for it to end, then KILL, which no shell can ignore
+# or trap, then a last check. A process still running is said on stderr, its
+# pidfile kept so that start refuses while it lives, and this returns 1.
+end_proven() {
+    local file=$1 secs=$2 what=$3 pid waited
+    [ -r "$file" ] || return 0
+    pid=$(cat "$file" 2>/dev/null || true)
+    case $pid in
+        '' | *[!0-9]*)
+            rm -f "$file"
+            return 0
+            ;;
+    esac
+    if kill -0 "$pid" 2>/dev/null; then
         kill "$pid" 2>/dev/null || true
-        sleep 1
-        kill -9 "$pid" 2>/dev/null || true
+        waited=0
+        while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt "$secs" ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+            sleep 1
+        fi
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "sctl: the $what (pid $pid) is still running after TERM and KILL; $file kept" >&2
+            return 1
+        fi
     fi
-    rm -f "$PID_FILE"
+    rm -f "$file"
+}
+
+stop_legacy() {
+    # Supervisor first, and proven gone, so ending the daemon below cannot
+    # race a respawn. A supervisor that outlived its stop kept respawning its
+    # daemon beside the next start's (ADR-016 decision 11).
+    end_proven "$SUP_PID_FILE" "$SUP_STOP_SECS" supervisor || return 1
+    end_proven "$PID_FILE" "$DAEMON_STOP_SECS" daemon
 }
 
 status() {
@@ -140,6 +164,23 @@ start() {
 
 stop() {
     stop_legacy "$@"
+}
+
+# The init's own restart: a start only after a stop that proved every process
+# gone, so a restart never leaves a supervisor beside the one it starts. With
+# no procd, rc.common's restart ignores TERM around its stop and starts
+# whatever its stop left (ADR-016 decision 11). Under procd, its stop and
+# start are procd's, run as rc.common's restart runs them.
+restart() {
+    if type procd_open_instance >/dev/null 2>&1; then
+        trap '' TERM
+        stop "$@"
+        trap - TERM
+        start "$@"
+        return
+    fi
+    stop || return 1
+    start "$@"
 }
 
 reload_service() {
