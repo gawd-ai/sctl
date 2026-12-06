@@ -57,6 +57,12 @@ pub struct Context {
     /// (ADR-010 decision 9); `None` where no agent's runs are in reach, as
     /// in `sctl upgrade` from a shell.
     pub recovery_runs: Option<crate::infra::Runs>,
+    /// The `instance` of the agent the upgrade's restart is to replace
+    /// (ADR-014 decision 6): the agent's own on the route, the running
+    /// agent's as its health gives it for `sctl upgrade` from a shell.
+    /// `None` when it is not known: the helper then counts any answer, as
+    /// before ADR-016.
+    pub instance: Option<String>,
 }
 
 /// One file the helper moves into place.
@@ -95,6 +101,12 @@ pub struct Plan {
     pub min_free_kb: u64,
     pub state_path: PathBuf,
     pub log_path: PathBuf,
+    /// The `instance` of the agent that staged (ADR-016 decision 11): an
+    /// answer that carries it, after the restart or a rollback's, comes from
+    /// the process the restart was to replace and is not counted. Absent
+    /// when it was not known.
+    #[serde(default)]
+    pub instance_before: Option<String>,
 }
 
 /// Parse an RFC 3339 instant (`2026-10-02T06:00:00Z`, fractional seconds
@@ -144,6 +156,21 @@ fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// The `instance` the agent's health gives now, read on loopback within
+/// the helper's own deadline for one read: for `sctl upgrade` from a shell,
+/// the process the helper's restart is to replace. `None` when health does
+/// not answer or names no process. It blocks.
+pub fn agent_instance(install: &InstallInfo, listen: &str) -> Option<String> {
+    use super::apply::Health as _;
+    super::apply::HttpHealth {
+        url: install.health_url(listen),
+        total: super::apply::HEALTH_READ_TOTAL,
+    }
+    .check()
+    .ok()?
+    .instance
 }
 
 /// The checks that refuse a request before anything is fetched. `Ok` is the
@@ -853,6 +880,7 @@ async fn stage(ctx: &Context, req: &Request, handle: &Handle) -> Result<(), Refu
         min_free_kb: install.min_free_kb,
         state_path: handle.path().to_path_buf(),
         log_path: stage.join("log"),
+        instance_before: ctx.instance.clone(),
     };
     let plan_path = stage.join("plan.json");
     std::fs::write(
@@ -1214,6 +1242,7 @@ mod tests {
             hold_file: PathBuf::from("/nonexistent/upgrade-hold"),
             running_version: "0.6.7.100".into(),
             recovery_runs: None,
+            instance: None,
         }
     }
 
@@ -1731,6 +1760,7 @@ mod tests {
                 hold_file: self.dir.join("no-hold"),
                 running_version: FROM.into(),
                 recovery_runs: None,
+                instance: Some("the-agent-that-staged".into()),
             }
         }
 
@@ -1858,6 +1888,10 @@ mod tests {
         }
         let plan: Plan =
             serde_json::from_slice(&std::fs::read(stage.join("plan.json")).unwrap()).unwrap();
+        assert_eq!(
+            plan.instance_before.as_deref(),
+            Some("the-agent-that-staged")
+        );
         assert_eq!(
             plan.swaps.len(),
             1,

@@ -22,10 +22,20 @@ pub const HEALTH_PASSES: u32 = 2;
 /// Before touching anything: the 202 and the state push must leave first.
 pub(crate) const SETTLE: Duration = Duration::from_secs(2);
 
+/// One answer of health.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub version: String,
+    pub tunnel: bool,
+    /// The process that answered (ADR-014 decision 6); `None` from an agent
+    /// before 0.6.14, which has none.
+    pub instance: Option<String>,
+}
+
 /// How the helper judges health: the real thing, or a stand-in for tests.
 pub trait Health {
-    /// `Ok(version, tunnel_connected)` when the service answered.
-    fn check(&mut self) -> Result<(String, bool), String>;
+    /// `Ok(answer)` when the service answered.
+    fn check(&mut self) -> Result<Answer, String>;
 }
 
 /// How long one health read may take, connect to last byte. A health
@@ -44,7 +54,7 @@ pub struct HttpHealth {
 }
 
 impl Health for HttpHealth {
-    fn check(&mut self) -> Result<(String, bool), String> {
+    fn check(&mut self) -> Result<Answer, String> {
         let body = http_get_within(&self.url, self.total)?;
         let json: serde_json::Value =
             serde_json::from_str(&body).map_err(|e| format!("health is not JSON: {e}"))?;
@@ -53,7 +63,12 @@ impl Health for HttpHealth {
             .ok_or("health has no version")?
             .to_string();
         let tunnel = json["tunnel"]["connected"].as_bool().unwrap_or(false);
-        Ok((version, tunnel))
+        let instance = json["instance"].as_str().map(ToString::to_string);
+        Ok(Answer {
+            version,
+            tunnel,
+            instance,
+        })
     }
 }
 
@@ -197,21 +212,51 @@ fn sync_disks() {
     unsafe { libc::sync() };
 }
 
+/// How a wait for health ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// [`HEALTH_PASSES`] answers in a row that count.
+    Healthy,
+    /// Not healthy, and every answer in the window came from the process
+    /// that staged: the restart did not replace it (ADR-016 decision 11).
+    OnlyBefore,
+    /// Not healthy.
+    NotHealthy,
+}
+
+/// The detail of a rollback that saw only the process that staged.
+pub const NOT_REPLACED: &str = "the restart did not replace the agent";
+
 /// Wait for health: `expected` version (any when `None`), the tunnel up when
-/// `need_tunnel`, [`HEALTH_PASSES`] times in a row within `window`.
+/// `need_tunnel`, [`HEALTH_PASSES`] times in a row within `window`. An
+/// answer from `before`, the process that staged, never counts: after a
+/// restart it is the process the restart was to replace.
 pub fn wait_healthy(
     health: &mut dyn Health,
     expected: Option<&Version>,
     need_tunnel: bool,
+    before: Option<&str>,
     window: Duration,
     interval: Duration,
     log: &mut Log,
-) -> bool {
+) -> Waited {
     let start = Instant::now();
     let mut passes = 0;
+    let (mut saw_before, mut saw_another) = (false, false);
     while start.elapsed() < window {
         match health.check() {
-            Ok((version, tunnel)) => {
+            Ok(answer) if before.is_some() && answer.instance.as_deref() == before => {
+                passes = 0;
+                saw_before = true;
+                log.line(&format!(
+                    "health: the process that staged still answers (version {})",
+                    answer.version
+                ));
+            }
+            Ok(Answer {
+                version, tunnel, ..
+            }) => {
+                saw_another = true;
                 let version_ok =
                     expected.is_none_or(|e| Version::parse(&version).as_ref() == Some(e));
                 let tunnel_ok = !need_tunnel || tunnel;
@@ -221,7 +266,7 @@ pub fn wait_healthy(
                         "health ok ({passes}/{HEALTH_PASSES}): version {version}, tunnel {tunnel}"
                     ));
                     if passes >= HEALTH_PASSES {
-                        return true;
+                        return Waited::Healthy;
                     }
                 } else {
                     passes = 0;
@@ -237,7 +282,11 @@ pub fn wait_healthy(
         }
         std::thread::sleep(interval);
     }
-    false
+    if saw_before && !saw_another {
+        Waited::OnlyBefore
+    } else {
+        Waited::NotHealthy
+    }
 }
 
 /// The helper's whole run, with its collaborators injected. Returns the
@@ -360,10 +409,12 @@ pub fn apply(
         health,
         expected.as_ref(),
         plan.need_tunnel,
+        plan.instance_before.as_deref(),
         window,
         interval,
         &mut log,
-    ) {
+    ) == Waited::Healthy
+    {
         return finish(state, Outcome::Ok, &mut log);
     }
     log.line(&format!(
@@ -411,12 +462,26 @@ fn rollback(
         Ok(code) => log.line(&format!("restart exited {code}")),
         Err(e) => log.line(&format!("restart: {e}")),
     }
-    // Back means the previous files answer health again; the tunnel is not
-    // required here, since a network that fell during the upgrade is not
-    // something the helper can repair and the old agent reconnects on its
-    // own when it can.
-    let back = wait_healthy(health, None, false, window, interval, log);
-    let outcome = if restored_all && back {
+    // Back means the previous files answer health again, from a process the
+    // restart started: the one that staged answering is not back, it was
+    // never replaced (ADR-016 decision 11). The tunnel is not required
+    // here, since a network that fell during the upgrade is not something
+    // the helper can repair and the old agent reconnects on its own when it
+    // can.
+    let back = wait_healthy(
+        health,
+        None,
+        false,
+        plan.instance_before.as_deref(),
+        window,
+        interval,
+        log,
+    );
+    if back == Waited::OnlyBefore {
+        log.line(NOT_REPLACED);
+        state.detail = Some(NOT_REPLACED.to_string());
+    }
+    let outcome = if restored_all && back == Waited::Healthy {
         Outcome::RolledBack
     } else {
         Outcome::NeedsHands
@@ -499,11 +564,19 @@ mod tests {
     use crate::upgrade::install::Layout;
     use crate::upgrade::stage::{Restore, Swap};
 
+    /// The process that staged, as health names it.
+    const BEFORE: &str = "instance-before";
+
     /// A scripted service: each `run` "restarts" it onto the version of the
-    /// file now at `binary`, and health answers from that file's content.
+    /// file now at `binary`, as a new process, and health answers from that
+    /// file's content. With `replaces` false a restart starts nothing new:
+    /// the process that staged keeps answering, as on the bench WE826 whose
+    /// init left a second supervisor (ADR-016 decision 11).
     struct Fake {
         binary: PathBuf,
         running: String,
+        instance: String,
+        replaces: bool,
         tunnel: bool,
         restarts: u32,
         /// Health answers to swallow before answering (per restart).
@@ -514,16 +587,19 @@ mod tests {
         fn run(&mut self, command: &str) -> Result<i32, String> {
             assert_eq!(command, "restart-it");
             self.restarts += 1;
-            self.running = std::fs::read_to_string(&self.binary)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            if self.replaces {
+                self.running = std::fs::read_to_string(&self.binary)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                self.instance = format!("instance-{}", self.restarts);
+            }
             Ok(0)
         }
     }
 
     impl Health for Fake {
-        fn check(&mut self) -> Result<(String, bool), String> {
+        fn check(&mut self) -> Result<Answer, String> {
             if self.silent > 0 {
                 self.silent -= 1;
                 return Err("connection refused".into());
@@ -531,7 +607,11 @@ mod tests {
             if self.running == "broken" {
                 return Err("connection refused".into());
             }
-            Ok((self.running.clone(), self.tunnel))
+            Ok(Answer {
+                version: self.running.clone(),
+                tunnel: self.tunnel,
+                instance: Some(self.instance.clone()),
+            })
         }
     }
 
@@ -543,7 +623,7 @@ mod tests {
         }
     }
     impl Health for Split<'_> {
-        fn check(&mut self) -> Result<(String, bool), String> {
+        fn check(&mut self) -> Result<Answer, String> {
             self.0.borrow_mut().check()
         }
     }
@@ -589,6 +669,7 @@ mod tests {
             min_free_kb: 0,
             state_path: dir.join("state.json"),
             log_path: dir.join("stage").join("log"),
+            instance_before: Some(BEFORE.into()),
         };
         Bench { dir, plan }
     }
@@ -615,12 +696,15 @@ mod tests {
         Fake {
             binary: b.plan.swaps[0].target.clone(),
             running: "0.6.7.1".into(),
+            instance: BEFORE.into(),
+            replaces: true,
             tunnel: true,
             restarts: 0,
             silent: 1,
         }
     }
 
+    /// A new process after the restart, answering with the new version.
     #[test]
     fn a_good_binary_is_swapped_restarted_and_confirmed() {
         let b = bench("ok", "0.6.8.2\n");
@@ -629,6 +713,7 @@ mod tests {
         assert_eq!(state.phase, Phase::Done);
         assert_eq!(state.outcome, Some(Outcome::Ok));
         assert_eq!(fake.restarts, 1);
+        assert_eq!(fake.instance, "instance-1");
         assert_eq!(
             std::fs::read_to_string(&b.plan.swaps[0].target)
                 .unwrap()
@@ -639,6 +724,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&b.dir);
     }
 
+    /// A new process after each restart: the rollback's answers with the
+    /// previous version, and that is back.
     #[test]
     fn a_binary_with_the_wrong_version_is_rolled_back() {
         let b = bench("wrong", "0.6.8.9\n");
@@ -646,6 +733,7 @@ mod tests {
         assert_eq!(outcome, Outcome::RolledBack);
         assert_eq!(state.outcome, Some(Outcome::RolledBack));
         assert_eq!(fake.restarts, 2);
+        assert_eq!(fake.instance, "instance-2");
         assert_eq!(
             std::fs::read_to_string(&b.plan.swaps[0].target)
                 .unwrap()
@@ -684,6 +772,52 @@ mod tests {
         let (outcome, state, _) = run(&b, fake(&b));
         assert_eq!(outcome, Outcome::NeedsHands);
         assert_eq!(state.outcome, Some(Outcome::NeedsHands));
+        assert_ne!(state.detail.as_deref(), Some(NOT_REPLACED));
+        let _ = std::fs::remove_dir_all(&b.dir);
+    }
+
+    /// The bench WE826 (ADR-016 decision 11): a restart that starts nothing
+    /// new, the process that staged answering throughout, with its version
+    /// and its tunnel. Its answers never count, after the restart or after
+    /// the rollback's: the outcome is `needs_hands`, saying why, never a
+    /// quiet `rolled_back`.
+    #[test]
+    fn the_process_that_staged_answering_throughout_needs_hands() {
+        let b = bench("not-replaced", "0.6.8.2\n");
+        let mut f = fake(&b);
+        f.replaces = false;
+        let (outcome, state, fake) = run(&b, f);
+        assert_eq!(outcome, Outcome::NeedsHands);
+        assert_eq!(state.outcome, Some(Outcome::NeedsHands));
+        assert_eq!(state.detail.as_deref(), Some(NOT_REPLACED));
+        assert_eq!(fake.restarts, 2, "the restart, then the rollback's");
+        let tail = state.log_tail.unwrap();
+        assert!(
+            tail.contains("the process that staged still answers (version 0.6.7.1)"),
+            "{tail}"
+        );
+        assert!(!tail.contains("health ok"), "{tail}");
+        // The previous files are back all the same.
+        assert_eq!(
+            std::fs::read_to_string(&b.plan.swaps[0].target)
+                .unwrap()
+                .trim(),
+            "0.6.7.1"
+        );
+        let _ = std::fs::remove_dir_all(&b.dir);
+    }
+
+    /// A plan that names no process (`sctl upgrade` where the agent's health
+    /// did not answer) counts any answer, as before ADR-016.
+    #[test]
+    fn a_plan_without_the_process_that_staged_counts_any_answer() {
+        let mut b = bench("no-before", "0.6.8.2\n");
+        b.plan.instance_before = None;
+        let mut f = fake(&b);
+        f.replaces = false;
+        let (outcome, state, _) = run(&b, f);
+        assert_eq!(outcome, Outcome::RolledBack);
+        assert_ne!(state.detail.as_deref(), Some(NOT_REPLACED));
         let _ = std::fs::remove_dir_all(&b.dir);
     }
 
@@ -721,23 +855,36 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 512];
-            let _ = s.read(&mut buf);
-            let body = r#"{"status":"ok","version":"0.6.8.2","tunnel":{"connected":true}}"#;
-            let _ = s.write_all(
-                format!(
-                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            );
+            for body in [
+                r#"{"status":"ok","instance":"abc","version":"0.6.8.2","tunnel":{"connected":true}}"#,
+                r#"{"status":"ok","version":"0.6.8.2","tunnel":{"connected":false}}"#,
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
         });
         let mut h = HttpHealth {
             url: format!("http://{addr}/api/health"),
             total: HEALTH_READ_TOTAL,
         };
-        assert_eq!(h.check().unwrap(), ("0.6.8.2".to_string(), true));
+        assert_eq!(
+            h.check().unwrap(),
+            Answer {
+                version: "0.6.8.2".into(),
+                tunnel: true,
+                instance: Some("abc".into()),
+            }
+        );
+        // An agent before 0.6.14 names no process.
+        assert_eq!(h.check().unwrap().instance, None);
     }
 
     /// One health read ends by its total deadline. A process that takes
@@ -781,11 +928,11 @@ mod tests {
 
     /// A scripted health that records when it was asked.
     struct Scripted {
-        answers: Vec<Result<(String, bool), String>>,
+        answers: Vec<Result<Answer, String>>,
         asked_at: Vec<Instant>,
     }
     impl Health for Scripted {
-        fn check(&mut self) -> Result<(String, bool), String> {
+        fn check(&mut self) -> Result<Answer, String> {
             self.asked_at.push(Instant::now());
             if self.answers.is_empty() {
                 Err("connection refused".into())
@@ -804,9 +951,16 @@ mod tests {
         assert_eq!(HEALTH_INTERVAL, Duration::from_secs(5));
         assert_eq!(HEALTH_WINDOW, Duration::from_mins(3));
 
-        let good = || Ok(("0.6.8.2".to_string(), true));
-        let no_tunnel = || Ok(("0.6.8.2".to_string(), false));
-        let old = || Ok(("0.6.7.1".to_string(), true));
+        let answer = |version: &str, tunnel: bool| {
+            Ok(Answer {
+                version: version.to_string(),
+                tunnel,
+                instance: Some("new".into()),
+            })
+        };
+        let good = || answer("0.6.8.2", true);
+        let no_tunnel = || answer("0.6.8.2", false);
+        let old = || answer("0.6.7.1", true);
         let dir = std::env::temp_dir().join(format!("sctl-apply-judgment-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut log = Log::open(&dir.join("log"));
@@ -819,14 +973,18 @@ mod tests {
             answers: vec![good(), Err("timed out".into()), good(), good()],
             asked_at: Vec::new(),
         };
-        assert!(wait_healthy(
-            &mut health,
-            expected.as_ref(),
-            true,
-            Duration::from_secs(5),
-            interval,
-            &mut log
-        ));
+        assert_eq!(
+            wait_healthy(
+                &mut health,
+                expected.as_ref(),
+                true,
+                Some(BEFORE),
+                Duration::from_secs(5),
+                interval,
+                &mut log
+            ),
+            Waited::Healthy
+        );
         assert_eq!(health.asked_at.len(), 4);
         assert!(health
             .asked_at
@@ -841,16 +999,94 @@ mod tests {
         };
         let window = Duration::from_millis(300);
         let at = Instant::now();
-        assert!(!wait_healthy(
-            &mut health,
-            expected.as_ref(),
-            true,
-            window,
-            interval,
-            &mut log
-        ));
+        assert_eq!(
+            wait_healthy(
+                &mut health,
+                expected.as_ref(),
+                true,
+                Some(BEFORE),
+                window,
+                interval,
+                &mut log
+            ),
+            Waited::NotHealthy
+        );
         assert!(at.elapsed() >= window);
         assert!(health.asked_at.len() >= 6, "{}", health.asked_at.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An answer from the process that staged never counts, and breaks a
+    /// count begun: a new process must answer twice in a row. A window in
+    /// which only that process answered says so.
+    #[test]
+    fn the_process_that_staged_is_never_a_pass() {
+        let from = |instance: &str| {
+            Ok(Answer {
+                version: "0.6.7.1".to_string(),
+                tunnel: true,
+                instance: Some(instance.to_string()),
+            })
+        };
+        let dir = std::env::temp_dir().join(format!("sctl-apply-instance-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = Log::open(&dir.join("log"));
+        let interval = Duration::from_millis(10);
+        let window = Duration::from_millis(200);
+        let mut wait = |answers: Vec<Result<Answer, String>>, before: Option<&str>| {
+            let mut health = Scripted {
+                answers,
+                asked_at: Vec::new(),
+            };
+            wait_healthy(&mut health, None, false, before, window, interval, &mut log)
+        };
+        // Any version is back after a rollback, but not from the process
+        // that staged: it answers throughout, between failed reads.
+        assert_eq!(
+            wait(
+                vec![
+                    from(BEFORE),
+                    Err("refused".into()),
+                    from(BEFORE),
+                    from(BEFORE)
+                ],
+                Some(BEFORE)
+            ),
+            Waited::OnlyBefore
+        );
+        // A new process once, the old one between: never twice in a row.
+        assert_eq!(
+            wait(
+                vec![from("new"), from(BEFORE), from("new"), from(BEFORE)],
+                Some(BEFORE)
+            ),
+            Waited::NotHealthy
+        );
+        // Twice in a row from a new process is back.
+        assert_eq!(
+            wait(vec![from(BEFORE), from("new"), from("new")], Some(BEFORE)),
+            Waited::Healthy
+        );
+        // An answer that names no process, from an agent before 0.6.14,
+        // is another process.
+        let unnamed = || {
+            Ok(Answer {
+                version: "0.6.6.1".to_string(),
+                tunnel: true,
+                instance: None,
+            })
+        };
+        assert_eq!(
+            wait(vec![unnamed(), unnamed()], Some(BEFORE)),
+            Waited::Healthy
+        );
+        // Nothing answering is not the old process answering.
+        assert_eq!(wait(Vec::new(), Some(BEFORE)), Waited::NotHealthy);
+        // With no process named, every answer counts, as before ADR-016.
+        assert_eq!(
+            wait(vec![from(BEFORE), from(BEFORE)], None),
+            Waited::Healthy
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
