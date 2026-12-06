@@ -10,6 +10,8 @@ under per-component headings. `server/CHANGELOG.md` is frozen.
 
 ## [Unreleased]
 
+## [0.6.15] - 2026-12-06
+
 ### Vehicle reader (ADR-016, TRD-13)
 - **The reader is a build feature.** `sctl obd` and its bench bridge are compiled into the `mips_24kc` device server only, the build the WE826 and the XE300 run: the cargo feature `obd`, which `devices/we826-qwd/build.sh` and `devices/xe300/build.sh` pass to the server and never to the plugin. Every other server, the relay's included, carries none of it: `sctl obd` is an unknown command there and `sctl help` lists no `obd`. CI lints and tests the server in both modes, and `scripts/check-no-reader.sh` fails a default release build that lists `obd` or holds the reader's strings.
 - **`[obd]` never stops the agent.** Every build reads the section as a raw table; nothing in it can fail the load or `validate()`. `GET /api/info` gains the `obd` group, `{"v": 1, "off": <reason>}`, present only with a section: `not_built`, `config_invalid` with `field`, `link_not_built` (`link = "j1939"`), or `monitor_later` for a usable section (no monitor runs in this release). An unusable section is one warn line at start, its reason and its field, never a value. The section is not a switch: it supplies the CLI's defaults, and a person's `--link` runs `probe`, `read` and `dtc` without it. Its keys: `link` (`"j1962"`, required, no default) and `adapter` (`"serial:<the chip's serial string>"` or `"port:<the sysfs port path>"`).
