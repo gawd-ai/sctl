@@ -78,6 +78,45 @@ pub async fn append_rotating(path: &Path, line: &str, max_bytes: u64) -> std::io
     .map_err(std::io::Error::other)?
 }
 
+/// Write a file readable by its owner only. The mode is set at creation, so
+/// there is no window in which the content is world-readable.
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+/// Write a file owner-readable only, synced, through a temporary file
+/// beside it (its name and `.tmp`) renamed over it, then sync its
+/// directory: a power cut leaves either the old file or this one, never a
+/// part of it. The Infra recovery file and the vehicle reader's pin
+/// (`obd.link`) are written so.
+pub fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    write_private(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    // The rename itself, on a filesystem that keeps it only once its
+    // directory is synced; best effort, since not every one takes it.
+    if let Some(dir) = path.parent().and_then(|dir| std::fs::File::open(dir).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +154,32 @@ mod tests {
         let rotated = append_rotating(&tmp, "first\n", 1_000_000).await.unwrap();
         assert!(!rotated);
         assert!(tmp.exists());
+    }
+
+    /// The whole file or nothing: through `<name>.tmp`, owner-readable
+    /// only, and no temporary file left behind.
+    #[test]
+    fn write_synced_replaces_the_file_whole_and_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("sctl-write-synced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["infra-recovery.json", "obd.link"] {
+            let path = dir.join(name);
+            write_synced(&path, b"first").unwrap();
+            write_synced(&path, b"second").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"second");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+            assert!(!dir.join(format!("{name}.tmp")).exists(), "{name}");
+        }
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["infra-recovery.json", "obd.link"]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn tempfile_path(name: &str) -> std::path::PathBuf {
