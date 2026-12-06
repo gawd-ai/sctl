@@ -441,11 +441,17 @@ finished state (the fleet does not need it; it is for a person at the box).
       the restart was to replace;
    6. on success writes `phase: done, outcome: ok` and exits;
    7. otherwise restores the rollback set, restarts, waits for health once
-      more (any version, never from `instance_before`) and writes
-      `rolled_back` (with the log tail), or `needs_hands` when even the
-      restore did not come back. When every answer of that window came from
-      `instance_before`, the outcome is `needs_hands` with the detail "the
-      restart did not replace the agent", never a quiet `rolled_back`.
+      more and writes `rolled_back` (with the log tail), or `needs_hands`
+      when even the restore did not come back. Back is the previous version
+      answering (0.6.15; any version before), never from `instance_before`
+      nor from a process that answered after the upgrade's restart, which
+      may be the version that failed, still running (0.6.15). When every
+      answer of a window came from a process its restart was to replace
+      (after the upgrade's restart, `instance_before`; after the
+      rollback's, that one or one the upgrade's restart started), the
+      outcome is `needs_hands` with the detail "the restart did not replace
+      the agent", never a quiet `rolled_back`; the rollback still runs, so
+      the previous files are in place.
 8. **The new agent** reads `state.json` at start. A state of `applying` with
    its own version means the helper's health check is under way: it reports
    `applying` and, when the helper writes `done`, reports that (the state file
@@ -494,7 +500,7 @@ and replayed after `net.state` and `infra.state`.
 | `done` | `ok` | The new version answered health twice with the tunnel up. |
 | `done` | `not_applied` | Refused or failed before anything moved; `reason` says why (`window_passed`, `no_clock`, `downgrade`, `no_install_json`, `no_artifact_for_target`, `below_min_from_version`, `manifest_unsigned`, `manifest_bad_signature`, `download_failed`, `sha256_mismatch`, `no_space`, `binary_does_not_run`, `helper_lost`, `held`). |
 | `done` | `rolled_back` | The new version did not pass health; the previous files are back and healthy. |
-| `done` | `needs_hands` | The restore did not come back healthy either, or the restart did not replace the agent (`detail`: "the restart did not replace the agent": only the process that staged answered); a person is needed. |
+| `done` | `needs_hands` | The restore did not come back healthy either, or a restart did not replace the agent (`detail`: "the restart did not replace the agent": after the upgrade's restart only the process that staged answered, or after the rollback's only that one or one the upgrade's restart started); a person is needed. |
 
 `running_version` is always the version of the agent that sent the message,
 which is how a collector tells "rolled back and the old one is talking" from

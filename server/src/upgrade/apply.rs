@@ -217,46 +217,89 @@ fn sync_disks() {
 pub enum Waited {
     /// [`HEALTH_PASSES`] answers in a row that count.
     Healthy,
-    /// Not healthy, and every answer in the window came from the process
-    /// that staged: the restart did not replace it (ADR-016 decision 11).
-    OnlyBefore,
+    /// Not healthy, and every answer in the window came from a process the
+    /// restart was to replace: the restart did not replace it (ADR-016
+    /// decision 11).
+    NotReplaced,
     /// Not healthy.
     NotHealthy,
 }
 
-/// The detail of a rollback that saw only the process that staged.
+/// A wait for health: how it ended, and who answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wait {
+    pub waited: Waited,
+    /// Every process that answered in the window and was not one the
+    /// restart was to replace, by its `instance`, first seen first. An
+    /// answer that names no process is not here.
+    pub answered: Vec<String>,
+}
+
+/// A process whose answers never count in a wait for health: the restart
+/// was to replace it. `what` names it in the helper's log.
+#[derive(Clone, Copy, Debug)]
+pub struct Replaced<'a> {
+    pub instance: &'a str,
+    pub what: &'a str,
+}
+
+/// The process that staged, in the helper's log.
+const STAGED: &str = "the process that staged";
+/// A process that answered after the upgrade's restart, in the log of the
+/// rollback's wait.
+const UPGRADED: &str = "the process the upgrade's restart started";
+
+/// The detail of an outcome whose window saw only a process the restart was
+/// to replace: after the upgrade's restart, the process that staged; after
+/// the rollback's, that one or one that answered after the upgrade's.
 pub const NOT_REPLACED: &str = "the restart did not replace the agent";
 
 /// Wait for health: `expected` version (any when `None`), the tunnel up when
 /// `need_tunnel`, [`HEALTH_PASSES`] times in a row within `window`. An
-/// answer from `before`, the process that staged, never counts: after a
-/// restart it is the process the restart was to replace.
+/// answer from a process in `replaced` never counts, and starts the count
+/// again: after a restart, it is a process the restart was to replace.
 pub fn wait_healthy(
     health: &mut dyn Health,
     expected: Option<&Version>,
     need_tunnel: bool,
-    before: Option<&str>,
+    replaced: &[Replaced<'_>],
     window: Duration,
     interval: Duration,
     log: &mut Log,
-) -> Waited {
+) -> Wait {
     let start = Instant::now();
     let mut passes = 0;
-    let (mut saw_before, mut saw_another) = (false, false);
+    let (mut saw_replaced, mut saw_another) = (false, false);
+    let mut answered: Vec<String> = Vec::new();
     while start.elapsed() < window {
         match health.check() {
-            Ok(answer) if before.is_some() && answer.instance.as_deref() == before => {
+            Ok(answer)
+                if replaced
+                    .iter()
+                    .any(|r| answer.instance.as_deref() == Some(r.instance)) =>
+            {
                 passes = 0;
-                saw_before = true;
+                saw_replaced = true;
+                let what = replaced
+                    .iter()
+                    .find(|r| answer.instance.as_deref() == Some(r.instance))
+                    .map_or(STAGED, |r| r.what);
                 log.line(&format!(
-                    "health: the process that staged still answers (version {})",
+                    "health: {what} still answers (version {})",
                     answer.version
                 ));
             }
             Ok(Answer {
-                version, tunnel, ..
+                version,
+                tunnel,
+                instance,
             }) => {
                 saw_another = true;
+                if let Some(instance) = instance {
+                    if !answered.contains(&instance) {
+                        answered.push(instance);
+                    }
+                }
                 let version_ok =
                     expected.is_none_or(|e| Version::parse(&version).as_ref() == Some(e));
                 let tunnel_ok = !need_tunnel || tunnel;
@@ -266,7 +309,10 @@ pub fn wait_healthy(
                         "health ok ({passes}/{HEALTH_PASSES}): version {version}, tunnel {tunnel}"
                     ));
                     if passes >= HEALTH_PASSES {
-                        return Waited::Healthy;
+                        return Wait {
+                            waited: Waited::Healthy,
+                            answered,
+                        };
                     }
                 } else {
                     passes = 0;
@@ -282,11 +328,22 @@ pub fn wait_healthy(
         }
         std::thread::sleep(interval);
     }
-    if saw_before && !saw_another {
-        Waited::OnlyBefore
+    let waited = if saw_replaced && !saw_another {
+        Waited::NotReplaced
     } else {
         Waited::NotHealthy
-    }
+    };
+    Wait { waited, answered }
+}
+
+/// Why an upgrade is rolled back, and what the upgrade's window saw.
+struct Failed {
+    why: String,
+    /// Only the process that staged answered after the upgrade's restart.
+    not_replaced: bool,
+    /// The processes that answered after the upgrade's restart: the ones
+    /// the rollback's restart is to replace.
+    answered: Vec<String>,
 }
 
 /// The helper's whole run, with its collaborators injected. Returns the
@@ -394,7 +451,14 @@ pub fn apply(
                     state.detail = Some(e);
                     return finish(state, Outcome::NotApplied, &mut log);
                 }
-                return rollback(plan, runner, health, window, interval, &mut log, state, e);
+                let failed = Failed {
+                    why: e,
+                    not_replaced: false,
+                    answered: Vec::new(),
+                };
+                return rollback(
+                    plan, runner, health, window, interval, &mut log, state, failed,
+                );
             }
         }
     }
@@ -405,16 +469,25 @@ pub fn apply(
         Err(e) => log.line(&format!("restart: {e}")),
     }
     let expected = Version::parse(&plan.to_version);
-    if wait_healthy(
+    let before: Vec<Replaced<'_>> = plan
+        .instance_before
+        .as_deref()
+        .map(|instance| Replaced {
+            instance,
+            what: STAGED,
+        })
+        .into_iter()
+        .collect();
+    let upgrade = wait_healthy(
         health,
         expected.as_ref(),
         plan.need_tunnel,
-        plan.instance_before.as_deref(),
+        &before,
         window,
         interval,
         &mut log,
-    ) == Waited::Healthy
-    {
+    );
+    if upgrade.waited == Waited::Healthy {
         return finish(state, Outcome::Ok, &mut log);
     }
     log.line(&format!(
@@ -422,15 +495,20 @@ pub fn apply(
         plan.to_version,
         window.as_secs()
     ));
+    // Only the process that staged answered: the new version never ran.
+    let not_replaced = upgrade.waited == Waited::NotReplaced;
+    let why = if not_replaced {
+        NOT_REPLACED.to_string()
+    } else {
+        format!("{} did not answer health", plan.to_version)
+    };
+    let failed = Failed {
+        why,
+        not_replaced,
+        answered: upgrade.answered,
+    };
     rollback(
-        plan,
-        runner,
-        health,
-        window,
-        interval,
-        &mut log,
-        state,
-        format!("{} did not answer health", plan.to_version),
+        plan, runner, health, window, interval, &mut log, state, failed,
     )
 }
 
@@ -443,10 +521,10 @@ fn rollback(
     interval: Duration,
     log: &mut Log,
     mut state: UpgradeState,
-    why: String,
+    failed: Failed,
 ) -> Outcome {
-    log.line(&format!("rolling back: {why}"));
-    state.detail = Some(why);
+    log.line(&format!("rolling back: {}", failed.why));
+    state.detail = Some(failed.why);
     let mut restored_all = true;
     for restore in &plan.restores {
         match place(&restore.backup, &restore.target, restore.mode) {
@@ -462,26 +540,45 @@ fn rollback(
         Ok(code) => log.line(&format!("restart exited {code}")),
         Err(e) => log.line(&format!("restart: {e}")),
     }
-    // Back means the previous files answer health again, from a process the
-    // restart started: the one that staged answering is not back, it was
-    // never replaced (ADR-016 decision 11). The tunnel is not required
-    // here, since a network that fell during the upgrade is not something
-    // the helper can repair and the old agent reconnects on its own when it
-    // can.
+    // Back means the previous version answers health again, from a process
+    // the rollback's restart started (ADR-016 decision 11): not the one that
+    // staged, which was never replaced, and not one that answered after the
+    // upgrade's restart, which may be the version that failed, still
+    // running. The tunnel is not required here, since a network that fell
+    // during the upgrade is not something the helper can repair and the old
+    // agent reconnects on its own when it can.
+    let mut replaced: Vec<Replaced<'_>> = plan
+        .instance_before
+        .as_deref()
+        .map(|instance| Replaced {
+            instance,
+            what: STAGED,
+        })
+        .into_iter()
+        .collect();
+    replaced.extend(failed.answered.iter().map(|instance| Replaced {
+        instance,
+        what: UPGRADED,
+    }));
+    let previous = Version::parse(&plan.from_version);
     let back = wait_healthy(
         health,
-        None,
+        previous.as_ref(),
         false,
-        plan.instance_before.as_deref(),
+        &replaced,
         window,
         interval,
         log,
-    );
-    if back == Waited::OnlyBefore {
+    )
+    .waited;
+    if back == Waited::NotReplaced {
         log.line(NOT_REPLACED);
         state.detail = Some(NOT_REPLACED.to_string());
     }
-    let outcome = if restored_all && back == Waited::Healthy {
+    // An upgrade whose restart did not replace the agent needs a person
+    // even when the rollback's did: the new version never ran, and the
+    // next restart may do the same (ADR-016 decision 11).
+    let outcome = if restored_all && back == Waited::Healthy && !failed.not_replaced {
         Outcome::RolledBack
     } else {
         Outcome::NeedsHands
@@ -569,25 +666,29 @@ mod tests {
 
     /// A scripted service: each `run` "restarts" it onto the version of the
     /// file now at `binary`, as a new process, and health answers from that
-    /// file's content. With `replaces` false a restart starts nothing new:
-    /// the process that staged keeps answering, as on the bench WE826 whose
-    /// init left a second supervisor (ADR-016 decision 11).
+    /// file's content. `replaces` says, for the upgrade's restart and then
+    /// the rollback's, whether it does: one that does not starts nothing
+    /// new, and the process already running keeps answering, as on the
+    /// bench WE826 whose init left a second supervisor (ADR-016 decision 11).
     struct Fake {
         binary: PathBuf,
         running: String,
         instance: String,
-        replaces: bool,
+        replaces: [bool; 2],
         tunnel: bool,
         restarts: u32,
         /// Health answers to swallow before answering (per restart).
         silent: u32,
+        /// Every health read fails until this many restarts have run.
+        deaf_until: u32,
     }
 
     impl Runner for Fake {
         fn run(&mut self, command: &str) -> Result<i32, String> {
             assert_eq!(command, "restart-it");
             self.restarts += 1;
-            if self.replaces {
+            let replaces = self.replaces[usize::try_from(self.restarts - 1).unwrap_or(1).min(1)];
+            if replaces {
                 self.running = std::fs::read_to_string(&self.binary)
                     .unwrap_or_default()
                     .trim()
@@ -600,6 +701,9 @@ mod tests {
 
     impl Health for Fake {
         fn check(&mut self) -> Result<Answer, String> {
+            if self.restarts < self.deaf_until {
+                return Err("connection refused".into());
+            }
             if self.silent > 0 {
                 self.silent -= 1;
                 return Err("connection refused".into());
@@ -697,10 +801,11 @@ mod tests {
             binary: b.plan.swaps[0].target.clone(),
             running: "0.6.7.1".into(),
             instance: BEFORE.into(),
-            replaces: true,
+            replaces: [true, true],
             tunnel: true,
             restarts: 0,
             silent: 1,
+            deaf_until: 0,
         }
     }
 
@@ -785,7 +890,7 @@ mod tests {
     fn the_process_that_staged_answering_throughout_needs_hands() {
         let b = bench("not-replaced", "0.6.8.2\n");
         let mut f = fake(&b);
-        f.replaces = false;
+        f.replaces = [false, false];
         let (outcome, state, fake) = run(&b, f);
         assert_eq!(outcome, Outcome::NeedsHands);
         assert_eq!(state.outcome, Some(Outcome::NeedsHands));
@@ -807,17 +912,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&b.dir);
     }
 
+    /// The upgrade's restart started the new version, which answered
+    /// without its tunnel; the rollback's restart did not replace it. It
+    /// answers on, with the version that failed: that is not the previous
+    /// files back, and never a `rolled_back` (ADR-016 decision 11: after a
+    /// rollback's restart, only an answer from a new process counts).
+    #[test]
+    fn the_process_the_upgrade_started_answering_after_the_rollback_needs_hands() {
+        let b = bench("upgraded-stays", "0.6.8.2\n");
+        let mut f = fake(&b);
+        f.tunnel = false;
+        f.replaces = [true, false];
+        let (outcome, state, fake) = run(&b, f);
+        assert_eq!(outcome, Outcome::NeedsHands);
+        assert_eq!(state.outcome, Some(Outcome::NeedsHands));
+        assert_eq!(state.detail.as_deref(), Some(NOT_REPLACED));
+        assert_eq!(fake.restarts, 2);
+        assert_eq!(fake.instance, "instance-1", "the upgrade's process runs on");
+        let tail = state.log_tail.unwrap();
+        assert!(
+            tail.contains(
+                "the process the upgrade's restart started still answers (version 0.6.8.2)"
+            ),
+            "{tail}"
+        );
+        // The previous files are back all the same.
+        assert_eq!(
+            std::fs::read_to_string(&b.plan.swaps[0].target)
+                .unwrap()
+                .trim(),
+            "0.6.7.1"
+        );
+        let _ = std::fs::remove_dir_all(&b.dir);
+    }
+
+    /// The same, where the upgrade's process did not answer in its own
+    /// window and so was never seen: after the rollback's restart it answers
+    /// with the version that failed, which is not the previous version.
+    #[test]
+    fn the_version_that_failed_answering_after_the_rollback_is_not_back() {
+        let b = bench("upgraded-late", "0.6.8.2\n");
+        let mut f = fake(&b);
+        f.replaces = [true, false];
+        // No answer at all until the rollback's restart.
+        f.deaf_until = 2;
+        let (outcome, state, fake) = run(&b, f);
+        assert_eq!(outcome, Outcome::NeedsHands);
+        assert_eq!(fake.restarts, 2);
+        let tail = state.log_tail.unwrap();
+        assert!(tail.contains("health not yet: version 0.6.8.2"), "{tail}");
+        assert!(!tail.contains("health ok"), "{tail}");
+        let _ = std::fs::remove_dir_all(&b.dir);
+    }
+
+    /// The upgrade's restart did not replace the agent: only the process
+    /// that staged answered in its window. The rollback's restart did, and
+    /// the previous files answer from a new process. The previous files are
+    /// back, but a restart that does not replace the agent needs a person:
+    /// `needs_hands`, saying why, never a `rolled_back` that names a health
+    /// failure of a version that never ran (ADR-016 decision 11).
+    #[test]
+    fn an_upgrade_restart_that_did_not_replace_the_agent_needs_hands() {
+        let b = bench("first-not-replaced", "0.6.8.2\n");
+        let mut f = fake(&b);
+        f.replaces = [false, true];
+        let (outcome, state, fake) = run(&b, f);
+        assert_eq!(outcome, Outcome::NeedsHands);
+        assert_eq!(state.outcome, Some(Outcome::NeedsHands));
+        assert_eq!(state.detail.as_deref(), Some(NOT_REPLACED));
+        assert_eq!(fake.restarts, 2);
+        assert_eq!(
+            fake.instance, "instance-2",
+            "the rollback's restart replaced it"
+        );
+        let tail = state.log_tail.unwrap();
+        assert!(
+            tail.contains(&format!("rolling back: {NOT_REPLACED}")),
+            "{tail}"
+        );
+        assert!(tail.contains("health ok (2/2): version 0.6.7.1"), "{tail}");
+        let _ = std::fs::remove_dir_all(&b.dir);
+    }
+
     /// A plan that names no process (`sctl upgrade` where the agent's health
-    /// did not answer) counts any answer, as before ADR-016.
+    /// did not answer) counts any answer after the upgrade's restart, as
+    /// before ADR-016, so its window cannot say the restart replaced
+    /// nothing. The rollback's restart is judged all the same: a process
+    /// that answered after the upgrade's never counts after it.
     #[test]
     fn a_plan_without_the_process_that_staged_counts_any_answer() {
+        // The upgrade's restart replaced nothing, the rollback's did.
         let mut b = bench("no-before", "0.6.8.2\n");
         b.plan.instance_before = None;
         let mut f = fake(&b);
-        f.replaces = false;
+        f.replaces = [false, true];
         let (outcome, state, _) = run(&b, f);
         assert_eq!(outcome, Outcome::RolledBack);
-        assert_ne!(state.detail.as_deref(), Some(NOT_REPLACED));
+        assert_eq!(
+            state.detail.as_deref(),
+            Some("0.6.8.2 did not answer health")
+        );
+        let _ = std::fs::remove_dir_all(&b.dir);
+
+        // Neither replaced anything.
+        let mut b = bench("no-before-none", "0.6.8.2\n");
+        b.plan.instance_before = None;
+        let mut f = fake(&b);
+        f.replaces = [false, false];
+        let (outcome, state, _) = run(&b, f);
+        assert_eq!(outcome, Outcome::NeedsHands);
+        assert_eq!(state.detail.as_deref(), Some(NOT_REPLACED));
         let _ = std::fs::remove_dir_all(&b.dir);
     }
 
@@ -966,6 +1170,10 @@ mod tests {
         let mut log = Log::open(&dir.join("log"));
         let expected = Version::parse("0.6.8.2");
         let interval = Duration::from_millis(30);
+        let staged = [Replaced {
+            instance: BEFORE,
+            what: STAGED,
+        }];
 
         // Healthy once, a failed read, then twice in a row: four reads, the
         // interval between each, and the count began again after the miss.
@@ -978,11 +1186,12 @@ mod tests {
                 &mut health,
                 expected.as_ref(),
                 true,
-                Some(BEFORE),
+                &staged,
                 Duration::from_secs(5),
                 interval,
                 &mut log
-            ),
+            )
+            .waited,
             Waited::Healthy
         );
         assert_eq!(health.asked_at.len(), 4);
@@ -1004,11 +1213,12 @@ mod tests {
                 &mut health,
                 expected.as_ref(),
                 true,
-                Some(BEFORE),
+                &staged,
                 window,
                 interval,
                 &mut log
-            ),
+            )
+            .waited,
             Waited::NotHealthy
         );
         assert!(at.elapsed() >= window);
@@ -1018,7 +1228,9 @@ mod tests {
 
     /// An answer from the process that staged never counts, and breaks a
     /// count begun: a new process must answer twice in a row. A window in
-    /// which only that process answered says so.
+    /// which only that process answered says so. After the rollback's
+    /// restart, the same holds for a process that answered after the
+    /// upgrade's. The wait names who else answered.
     #[test]
     fn the_process_that_staged_is_never_a_pass() {
         let from = |instance: &str| {
@@ -1033,15 +1245,31 @@ mod tests {
         let mut log = Log::open(&dir.join("log"));
         let interval = Duration::from_millis(10);
         let window = Duration::from_millis(200);
-        let mut wait = |answers: Vec<Result<Answer, String>>, before: Option<&str>| {
+        let staged = Replaced {
+            instance: BEFORE,
+            what: STAGED,
+        };
+        let upgraded = Replaced {
+            instance: "upgraded",
+            what: UPGRADED,
+        };
+        let mut wait = |answers: Vec<Result<Answer, String>>, replaced: &[Replaced<'_>]| {
             let mut health = Scripted {
                 answers,
                 asked_at: Vec::new(),
             };
-            wait_healthy(&mut health, None, false, before, window, interval, &mut log)
+            wait_healthy(
+                &mut health,
+                None,
+                false,
+                replaced,
+                window,
+                interval,
+                &mut log,
+            )
         };
-        // Any version is back after a rollback, but not from the process
-        // that staged: it answers throughout, between failed reads.
+        // Not from the process that staged: it answers throughout, between
+        // failed reads.
         assert_eq!(
             wait(
                 vec![
@@ -1050,21 +1278,41 @@ mod tests {
                     from(BEFORE),
                     from(BEFORE)
                 ],
-                Some(BEFORE)
-            ),
-            Waited::OnlyBefore
+                &[staged]
+            )
+            .waited,
+            Waited::NotReplaced
         );
         // A new process once, the old one between: never twice in a row.
         assert_eq!(
             wait(
                 vec![from("new"), from(BEFORE), from("new"), from(BEFORE)],
-                Some(BEFORE)
-            ),
+                &[staged]
+            )
+            .waited,
             Waited::NotHealthy
         );
         // Twice in a row from a new process is back.
         assert_eq!(
-            wait(vec![from(BEFORE), from("new"), from("new")], Some(BEFORE)),
+            wait(vec![from(BEFORE), from("new"), from("new")], &[staged]).waited,
+            Waited::Healthy
+        );
+        // After the rollback's restart, a process that answered after the
+        // upgrade's never counts either.
+        assert_eq!(
+            wait(
+                vec![from("upgraded"), from(BEFORE), from("upgraded")],
+                &[staged, upgraded]
+            )
+            .waited,
+            Waited::NotReplaced
+        );
+        assert_eq!(
+            wait(
+                vec![from("upgraded"), from("back"), from("back")],
+                &[staged, upgraded]
+            )
+            .waited,
             Waited::Healthy
         );
         // An answer that names no process, from an agent before 0.6.14,
@@ -1077,15 +1325,25 @@ mod tests {
             })
         };
         assert_eq!(
-            wait(vec![unnamed(), unnamed()], Some(BEFORE)),
+            wait(vec![unnamed(), unnamed()], &[staged]).waited,
             Waited::Healthy
         );
         // Nothing answering is not the old process answering.
-        assert_eq!(wait(Vec::new(), Some(BEFORE)), Waited::NotHealthy);
+        assert_eq!(wait(Vec::new(), &[staged]).waited, Waited::NotHealthy);
         // With no process named, every answer counts, as before ADR-016.
         assert_eq!(
-            wait(vec![from(BEFORE), from(BEFORE)], None),
+            wait(vec![from(BEFORE), from(BEFORE)], &[]).waited,
             Waited::Healthy
+        );
+        // Who answered, apart from the replaced: each once, first seen
+        // first; an answer that names no process is not named.
+        assert_eq!(
+            wait(
+                vec![from("a"), from(BEFORE), unnamed(), from("b"), from("a")],
+                &[staged]
+            )
+            .answered,
+            vec!["a".to_string(), "b".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
