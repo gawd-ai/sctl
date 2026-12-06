@@ -69,7 +69,7 @@ Code paths are under `server/src/`; `devices/`, `docs/` and `.github/` are at th
    - The reader loads no kernel module and drives the chip through usbfs only (ADR-015 decision 1). The module that rebooted the bench unit was a kernel module (ADR-015 section 1).
    - In this release nothing reads the vehicle unless a person runs `sctl obd`.
    - The monitor, when it comes, is skipped in safe mode (section 6).
-   - Removing `[obd]` turns the reader off.
+   - The section does not gate a person's run: `--link` runs `probe`, `read` and `dtc` without it (decision 4). Whether a run should refuse without the section is open for the owner (section 7, item 8).
 
 ### Part B: the bus
 
@@ -172,3 +172,4 @@ Code paths are under `server/src/`; `devices/`, `docs/` and `.github/` are at th
 5. **`NO DATA` against a pinned VIN** ends the run `no_car_answer` and keeps the pin (decision 5.4 as built): a sleeping vehicle answers so, and so does a vehicle on the pinned protocol that does not offer `0902`, which this decision says does not match. The agent cannot tell the two apart from one answer.
 6. **A vehicle that answers no VIN and no `0900` bitmap** (no service `09`) is never pinned, so every run with it searches (`ATSP0`) and writes the adapter's memory, against decision 7's once per vehicle. Counting that second silence as the sign would rest on a guess, so the build does not.
 7. **`--unpin`** (decision 5.4, added in TRD-13's review): an adapter moved to a vehicle on another protocol ends every pinned run `no_car_answer`, which the agent cannot tell from a sleeping vehicle, so it never drops that pin itself. A person's `--unpin` does, before a run. Whether the fleet offers it, and to whom, is the fleet's.
+8. **Whether a run needs `[obd]`.** As built, a person's `--link` runs `probe`, `read` and `dtc` on any unit carrying the reader, a fixed-site XE300 included, with or without the section (decision 4). Refusing a run without the section (`reader_off`) would make the section the unit's opt-in, written by its installer, and `--link` a declaration only where one exists.

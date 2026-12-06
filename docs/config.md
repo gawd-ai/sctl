@@ -52,9 +52,11 @@ loaded no file takes the variable out of those environments. A request's
 
 Every section is optional. `[server]`, `[auth]`, `[shell]`, `[device]`,
 `[logging]`, and `[supervisor]` fall back to defaults field-by-field;
-`[tunnel]`, `[comms]`, `[gps]`, `[lte]` and `[obd]` are
-**absent-means-disabled**: omit the whole section to turn the subsystem
-off.
+`[tunnel]`, `[comms]`, `[gps]` and `[lte]` are **absent-means-disabled**:
+omit the whole section to turn the subsystem off. `[obd]` is not a switch:
+without it nothing reads a vehicle unbidden (no monitor runs in this
+release), and a person's `sctl obd probe`, `read` or `dtc` with `--link`
+still runs (see [`[obd]`](#obd)).
 
 ## Validation
 
@@ -354,7 +356,10 @@ other build carries none of it.
 **The section never fails the agent.** Every build reads `[obd]` as a raw
 table after the config has loaded: no value in it makes the load fail or
 adds a `validate()` error, so the agent and its tunnel run whatever it says.
-Absent, nothing changes and `GET /api/info` has no `obd` group. Present, the
+Absent, nothing changes and `GET /api/info` has no `obd` group; the
+section does not turn the reader off, since a person's `--link` runs
+`probe`, `read` and `dtc` without it, and only supplies their defaults
+(`link`, `adapter`). Present, the
 group says why the reader is off, `{"v": 1, "off": <reason>}`, with `field`
 for `config_invalid`, and a section the reader cannot use is one warn line at
 start naming the reason and the field, never a value:
