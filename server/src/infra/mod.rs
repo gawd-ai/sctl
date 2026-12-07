@@ -59,6 +59,7 @@ pub mod profiles;
 pub mod routes;
 
 use crate::atomic::AtomicU64;
+use crate::util::{write_private, write_synced};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -1255,43 +1256,6 @@ impl InfraState {
         }
         self.changed();
     }
-}
-
-// ─── Helpers ─────────────────────────────────────────────────────────
-
-/// Write a file readable by its owner only. The mode is set at creation, so
-/// there is no window in which the content is world-readable.
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(data)?;
-    file.sync_all()
-}
-
-/// Write a file owner-readable only, synced, through a temporary file
-/// renamed over it, then sync its directory: a power cut leaves either the
-/// old file or this one, never a part of it.
-fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    write_private(&tmp, data)?;
-    std::fs::rename(&tmp, path)?;
-    // The rename itself, on a filesystem that keeps it only once its
-    // directory is synced; best effort, since not every one takes it.
-    if let Some(dir) = path.parent().and_then(|dir| std::fs::File::open(dir).ok()) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
 }
 
 /// `<state_dir>/infra-recovery.json` (ADR-010 decision 9), and the order

@@ -80,6 +80,12 @@ enum Command {
     Net {
         args: Vec<String>,
     },
+    /// `sctl obd <verb> ...`: a vehicle's OBD-II through a USB adapter
+    /// (ADR-015), in a build with the `obd` feature only (ADR-016).
+    #[cfg(feature = "obd")]
+    Obd {
+        args: Vec<String>,
+    },
     /// `sctl target`: the compile target.
     PrintTarget,
     /// `sctl install-info`: `install.json` with defaults applied.
@@ -132,6 +138,10 @@ async fn main() {
         }
         Command::Net { args } => {
             std::process::exit(sctl::net_tools::main(args).await);
+        }
+        #[cfg(feature = "obd")]
+        Command::Obd { args } => {
+            std::process::exit(sctl::obd::main(&args));
         }
         Command::PrintTarget => {
             println!("{}", sctl::upgrade::TARGET);
@@ -215,7 +225,7 @@ async fn run_upgrade_cli(
             return 1;
         }
     };
-    let ctx = sctl::upgrade::stage::Context {
+    let mut ctx = sctl::upgrade::stage::Context {
         state_dir: config.server.state_dir().to_string(),
         listen: config.server.listen.clone(),
         install,
@@ -227,6 +237,8 @@ async fn run_upgrade_cli(
         running_version: VERSION.to_string(),
         // Another process: the agent's recovery runs are not in reach here.
         recovery_runs: None,
+        // Read below, once nothing refuses the request.
+        instance: None,
     };
     let req = sctl::upgrade::stage::Request {
         version: version.clone(),
@@ -254,6 +266,18 @@ async fn run_upgrade_cli(
     if handle.current().in_flight() {
         eprintln!("an upgrade is in flight: {:?}", handle.current());
         return 1;
+    }
+    // The process the helper's restart is to replace is the agent, not
+    // this one: its instance as its health gives it now, read off the
+    // runtime (a blocking read, at most 5 s). None when it does not answer.
+    if let Some(install) = ctx.install.clone() {
+        let listen = ctx.listen.clone();
+        ctx.instance = tokio::task::spawn_blocking(move || {
+            sctl::upgrade::stage::agent_instance(&install, &listen)
+        })
+        .await
+        .ok()
+        .flatten();
     }
     handle.set(UpgradeState::staging(
         req.request_id.clone(),
@@ -319,6 +343,8 @@ where
                 "supervise" => Ok(Command::PrintHelp(supervise_help())),
                 "upgrade" => Ok(Command::PrintHelp(upgrade_help())),
                 "net" => Ok(Command::PrintHelp(sctl::net_tools::help())),
+                #[cfg(feature = "obd")]
+                "obd" => Ok(Command::PrintHelp(sctl::obd::help())),
                 other => Err(format!("unknown help topic '{other}'")),
             }
         }
@@ -338,6 +364,11 @@ where
         "net" => {
             args.remove(0);
             Ok(Command::Net { args })
+        }
+        #[cfg(feature = "obd")]
+        "obd" => {
+            args.remove(0);
+            Ok(Command::Obd { args })
         }
         "upgrade-apply" => {
             args.remove(0);
@@ -481,11 +512,30 @@ where
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+/// The `obd` line of the command list, in a build with the reader only
+/// (ADR-016 decision 1).
+#[cfg(feature = "obd")]
+macro_rules! obd_help_line {
+    () => {
+        "  obd        Read a vehicle's OBD-II through a USB adapter (see `help obd`)\n"
+    };
+}
+#[cfg(not(feature = "obd"))]
+macro_rules! obd_help_line {
+    () => {
+        ""
+    };
+}
+
 fn main_help() -> &'static str {
-    "Remote shell control service for Linux devices\n\n\
+    concat!(
+        "Remote shell control service for Linux devices\n\n\
 Usage: sctl [COMMAND] [OPTIONS]\n\n\
-Commands:\n  serve      Run the HTTP/WS server (default when no subcommand is given)\n  supervise  Start and monitor the server process\n  upgrade    Upgrade this agent to a signed release (see `help upgrade`)\n  net        Network tools for runbooks: snmp, http, tcp (see `help net`)\n  help       Print this message or the help for a command\n\n\
+Commands:\n  serve      Run the HTTP/WS server (default when no subcommand is given)\n  supervise  Start and monitor the server process\n  upgrade    Upgrade this agent to a signed release (see `help upgrade`)\n  net        Network tools for runbooks: snmp, http, tcp (see `help net`)\n",
+        obd_help_line!(),
+        "  help       Print this message or the help for a command\n\n\
 Options:\n  -h, --help     Print help\n  -V, --version  Print version"
+    )
 }
 
 fn serve_help() -> &'static str {
@@ -641,6 +691,19 @@ async fn run_server(config_path: Option<&str>, skip_lock: bool) {
     // this config names, and every command the agent runs gets the config's
     // path as SCTL_AGENT_CONFIG, so its `sctl net` reads the same.
     sctl::net_tools::declare_agent(&config, Config::file_for(config_path));
+
+    // `[obd]` never stops the agent (ADR-016 decision 2): a section the
+    // reader cannot use is this one line, its reason and its field, never a
+    // value of it. `GET /api/info` answers the same in its `obd` group.
+    if let Some((off, field)) = config.obd_off() {
+        if off != "monitor_later" {
+            warn!(
+                off,
+                field = field.unwrap_or("none"),
+                "[obd] is set and the vehicle reader is off"
+            );
+        }
+    }
 
     // Acquire exclusive lock — prevents dual instances (e.g. upgrade race, cron watchdog).
     // Skipped when launched by supervisor (which holds its own lock).
@@ -828,12 +891,23 @@ async fn run_server(config_path: Option<&str>, skip_lock: bool) {
     let upgrade = Arc::new(sctl::upgrade::state::Handle::open(
         config.server.state_dir(),
     ));
-    let upgrade_stage_dir = sctl::upgrade::state::upgrade_dir(config.server.state_dir())
-        .join("stage")
-        .join(upgrade.current().to_version.unwrap_or_default());
-    let helper_working = sctl::upgrade::watch::reconcile(&upgrade, &upgrade_stage_dir, VERSION);
+    // The helper's lock is looked for in the stage the upgrade route names
+    // (on `ramboot`, under the boot cache), where the helper takes it. On
+    // `ramboot` the stage of a settled upgrade is removed once no helper
+    // holds that lock: here at start, or by the watcher once the helper
+    // wrote its outcome and let go.
+    let helper_working = sctl::upgrade::watch::reconcile(
+        &upgrade,
+        install.as_ref(),
+        config.server.state_dir(),
+        VERSION,
+    );
     if helper_working {
-        tokio::spawn(sctl::upgrade::watch::watch_until_done(upgrade.clone()));
+        tokio::spawn(sctl::upgrade::watch::watch_until_done(
+            upgrade.clone(),
+            install.clone(),
+            config.server.state_dir().to_string(),
+        ));
     }
 
     // Where its last restart on request stands (ADR-014): settled as this
@@ -1445,7 +1519,7 @@ fn create_private_dir(path: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod cli_tests {
-    use super::{parse_cli, parse_log_level, serve_help, Command};
+    use super::{main_help, parse_cli, parse_log_level, serve_help, Command};
     use tracing_subscriber::filter::LevelFilter;
 
     fn parse(args: &[&str]) -> Result<Command, String> {
@@ -1505,6 +1579,42 @@ mod cli_tests {
         assert_eq!(parse(&["restart-apply", &format!("--dir={dir}")]), helper);
         assert!(parse(&["restart-apply"]).is_err());
         assert!(parse(&["restart-apply", "--stage", dir]).is_err());
+    }
+
+    #[cfg(feature = "obd")]
+    #[test]
+    fn obd_takes_the_rest_of_the_line() {
+        assert_eq!(
+            parse(&["obd", "read", "speed", "--baud", "38400"]),
+            Ok(Command::Obd {
+                args: vec![
+                    "read".to_string(),
+                    "speed".to_string(),
+                    "--baud".to_string(),
+                    "38400".to_string()
+                ]
+            })
+        );
+        assert_eq!(
+            parse(&["help", "obd"]),
+            Ok(Command::PrintHelp(sctl::obd::help()))
+        );
+        assert!(main_help().contains("\n  obd        Read a vehicle's OBD-II"));
+    }
+
+    /// A build without the reader (ADR-016 decision 1): `sctl obd` is an
+    /// unknown command, `help obd` an unknown topic, and the command list
+    /// names no `obd`.
+    #[cfg(not(feature = "obd"))]
+    #[test]
+    fn a_build_without_the_reader_knows_no_obd() {
+        assert!(parse(&["obd", "probe", "--link", "j1962"]).is_err());
+        assert!(parse(&["obd"]).is_err());
+        assert!(parse(&["help", "obd"]).is_err());
+        assert!(!main_help().contains("obd"), "{}", main_help());
+        assert!(!main_help().contains("OBD"), "{}", main_help());
+        assert!(main_help().contains("\n  net        Network tools"));
+        assert!(main_help().contains("\n  help       Print this message"));
     }
 
     #[test]

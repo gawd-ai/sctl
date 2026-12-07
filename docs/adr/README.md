@@ -17,5 +17,6 @@ A decision that shapes the agent, the relay or the way they are built and releas
 | [013](013-a-session-starts-closed-to-ai-clients.md) | A session starts closed to AI clients | Accepted (2026-10-25) | [TRD-9](../trd/TRD-9-release-0-6-12.md) (release 0.6.12) |
 | [014](014-the-agent-restarts-itself-through-one-authenticated-route.md) | The agent restarts itself through one authenticated route | Proposed (2026-11-22) | [TRD-10](../trd/TRD-10-the-agents-own-restart.md) ([TRD-11](../trd/TRD-11-release-0-6-14.md), release 0.6.14) |
 | [015](015-the-agent-reads-a-vehicles-obd-through-a-usb-adapter-it-drives-itself.md) | The agent reads a vehicle's OBD-II through a USB adapter it drives itself | Accepted (2026-12-06) | [TRD-12](../trd/TRD-12-sctl-obd.md) |
+| [016](016-the-vehicle-reader-is-a-module-that-never-transmits-on-a-bus-it-has-not-identified.md) | The vehicle reader is a module that never transmits on a bus it has not identified | Accepted (2026-12-06) | [TRD-13](../trd/TRD-13-the-vehicle-reader-release-0-6-15.md) (release 0.6.15). Narrows ADR-015 decisions 2 and 3; changes the `ramboot` staging TRD-2 built and the shared `ramboot` init |
 
 ADR-008 and ADR-009 are reserved: ADR-008 for a router's WAN digest (fleet TRD-28, appendix A), ADR-009 for an uplink's throughput (fleet TRD-29). Each ships later with a TRD of its own, so 010 follows 007.

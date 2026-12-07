@@ -27,6 +27,8 @@ example at [`server/relay.toml.example`](../server/relay.toml.example).
 - [`[comms]`](#comms)
 - [`[gps]`](#gps)
 - [`[lte]`](#lte)
+- [`[upgrade]`](#upgrade)
+- [`[obd]`](#obd)
 
 ## Precedence and loading
 
@@ -50,8 +52,11 @@ loaded no file takes the variable out of those environments. A request's
 
 Every section is optional. `[server]`, `[auth]`, `[shell]`, `[device]`,
 `[logging]`, and `[supervisor]` fall back to defaults field-by-field;
-`[tunnel]`, `[comms]`, `[gps]`, and `[lte]` are **absent-means-disabled** —
-omit the whole section to turn the subsystem off.
+`[tunnel]`, `[comms]`, `[gps]` and `[lte]` are **absent-means-disabled**:
+omit the whole section to turn the subsystem off. `[obd]` is not a switch:
+without it nothing reads a vehicle unbidden (no monitor runs in this
+release), and a person's `sctl obd probe`, `read` or `dtc` with `--link`
+still runs (see [`[obd]`](#obd)).
 
 ## Validation
 
@@ -70,6 +75,9 @@ exits. The rules:
   `tunnel.bind_address`: one pins the tunnel to an interface, the other moves
   the relay's route between uplinks.
 - `[gps]` or `[lte]` require an enabled `[comms]` section (see below).
+
+`[obd]` is never validated here: nothing in it can stop the agent (see
+[`[obd]`](#obd)).
 
 ## `[server]`
 
@@ -337,3 +345,47 @@ decides when a device is asked; these keys decide whether the box listens.
 |-----|---------|-------------|
 | `hold` | `false` | Refuse every `POST /api/upgrade` (`423 UPGRADE_HELD`) and report `not_applied` with reason `held`. The file `/etc/sctl/upgrade-hold` (first line: the reason) does the same without a config edit, for a hand at the box. |
 | `trust_keys` | `[]` | Extra release signing public keys, 64 hex characters each, trusted beside the keys embedded in the binary: a bench or a lab signing its own builds. A key that does not parse is a config error. Never set in the fleet. |
+
+## `[obd]`
+
+The vehicle reader (ADR-016): `sctl obd probe`, `read` and `dtc` through an
+FTDI-based ELM327 USB adapter, and the bench bridge. The reader is built
+into the `mips_24kc` device server only (the WE826 and the XE300); every
+other build carries none of it.
+
+**The section never fails the agent.** Every build reads `[obd]` as a raw
+table after the config has loaded: no value in it makes the load fail or
+adds a `validate()` error, so the agent and its tunnel run whatever it says.
+Absent, nothing changes and `GET /api/info` has no `obd` group; the
+section does not turn the reader off, since a person's `--link` runs
+`probe`, `read` and `dtc` without it, and only supplies their defaults
+(`link`, `adapter`). Present, the
+group says why the reader is off, `{"v": 1, "off": <reason>}`, with `field`
+for `config_invalid`, and a section the reader cannot use is one warn line at
+start naming the reason and the field, never a value:
+
+| Reason | When |
+|--------|------|
+| `not_built` | A build without the reader, whatever the section holds. |
+| `config_invalid` | A field holds what the reader does not read; `field` names it (`link`, `adapter`, or `obd` when the section is not a table). |
+| `link_not_built` | `link = "j1939"`: reserved, not built in this release. |
+| `monitor_later` | A usable section in a build with the reader. No monitor runs in this release: the reader reads only when a person runs `sctl obd`. |
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `link` | none (required) | The bus the unit is plugged into, declared by a person who looked: `"j1962"`, a car's OBD-II port. There is no default and no `auto`; `"j1939"` is reserved. `sctl obd probe`, `read` and `dtc` refuse without it or `--link j1962` (exit 2, `link_required`). `--link` stands for a section that declares no `link`, never against one that declares another: a `link` that is not the one `--link` names (`"j1939"` or a value the reader does not read included) refuses the run (exit 2, `link_conflict`, naming both) before anything is sent. |
+| `adapter` | the one supported adapter | Which adapter to use, by a name that holds when it is plugged in again: `"serial:<the chip's serial string>"` (1 to 64 bytes of printable ASCII, sysfs `serial`) or `"port:<the sysfs port path>"` (`1-1.2`), never a usbfs device number. Absent, the one supported adapter is used; two or more are refused `several_adapters` and nothing is claimed. `--device` overrides it. |
+
+A key the reader does not know is ignored. The cadences and thresholds are
+compiled constants: a run refuses above 18 V (`unsupported_vehicle`, a 24 V
+vehicle is not served on `j1962`) and below 6 V (`no_vehicle_power`), read
+with `ATRV` before anything reaches the vehicle. The protocol a vehicle
+answered on is remembered in `<state_dir>/obd.link` with the adapter's
+serial string and the vehicle's VIN, so a later run sends the adapter no
+protocol search. Only another VIN read whole drops it; a pinned run that
+gets no answer keeps it, since a sleeping vehicle gives none. So an adapter
+moved to a vehicle on another protocol ends every pinned run
+`no_car_answer`: a person's `sctl obd probe --link j1962 --unpin` removes
+`obd.link` under the run's lock before anything is sent, and that run
+searches once and pins what answers. The section is written by the unit's
+installer; no route of the agent writes it.

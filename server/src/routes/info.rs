@@ -16,6 +16,7 @@
 //! | `disk`         | `statvfs("/")` syscall                              |
 //! | `interfaces`   | `/proc/net/dev` + sysfs (`master`, `bridge`), `getifaddrs` for addresses |
 //! | `infra`        | the Infra monitor's digest, its own cell, never the Infra lock (ADR-010) |
+//! | `obd`          | `[obd]` as the config holds it (ADR-016), only when the section is there |
 
 use axum::{
     extract::{Query, State},
@@ -45,6 +46,7 @@ pub(crate) struct InfoGroups {
     gps: bool,
     lte: bool,
     infra: bool,
+    obd: bool,
 }
 
 impl InfoGroups {
@@ -57,6 +59,7 @@ impl InfoGroups {
             gps: true,
             lte: true,
             infra: true,
+            obd: true,
         }
     }
 
@@ -80,6 +83,7 @@ impl InfoGroups {
             gps: requested.contains("gps"),
             lte: requested.contains("lte"),
             infra: requested.contains("infra"),
+            obd: requested.contains("obd"),
         }
     }
 }
@@ -261,6 +265,18 @@ pub(crate) async fn info_with_groups(
         // Read from the digest's own cell, never under the Infra lock: a
         // lock held for good shows as `rounds` standing still.
         response["infra"] = serde_json::to_value(state.infra_digest.group()).unwrap_or_default();
+    }
+
+    if groups.obd {
+        // `[obd]` never stops the agent (ADR-016 decision 2): the group
+        // says why the reader is off, and with no section there is none.
+        if let Some((off, field)) = state.config.obd_off() {
+            let mut group = json!({"v": 1, "off": off});
+            if let Some(field) = field {
+                group["field"] = json!(field);
+            }
+            response["obd"] = group;
+        }
     }
 
     let serialize_started = Instant::now();
@@ -796,6 +812,49 @@ mod infra_group_tests {
         let core = info(&state, Some("core")).await;
         assert!(core.get("serial").is_some());
         assert!(core.get("infra").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A state whose config is `text`.
+    fn state_with(dir: &std::path::Path, text: &str) -> AppState {
+        let mut config: Config = toml::from_str(text).unwrap();
+        config.server.data_dir = dir.join("data").display().to_string();
+        let gate = Arc::new(Gate::for_agent(&config, None, None));
+        AppState::for_tests(config, gate)
+    }
+
+    /// The `obd` group (ADR-016 decision 2): absent with no section, in
+    /// `all` and alone, never in `core`; its answer depends on the build.
+    #[tokio::test]
+    async fn the_obd_group_says_why_the_reader_is_off() {
+        let dir = scratch("obd");
+        let none = state_with(&dir, "");
+        assert!(info(&none, None).await.get("obd").is_none());
+        assert!(info(&none, Some("obd")).await.get("obd").is_none());
+
+        let usable = state_with(&dir, "[obd]\nlink = \"j1962\"\n");
+        let bad = state_with(&dir, "[obd]\nlink = \"j1962\"\nadapter = 6015\n");
+        #[cfg(not(feature = "obd"))]
+        let (want_usable, want_bad) = (
+            json!({"v": 1, "off": "not_built"}),
+            json!({"v": 1, "off": "not_built"}),
+        );
+        #[cfg(feature = "obd")]
+        let (want_usable, want_bad) = (
+            json!({"v": 1, "off": "monitor_later"}),
+            json!({"v": 1, "off": "config_invalid", "field": "adapter"}),
+        );
+        for groups in [None, Some("all"), Some("obd"), Some("core,obd")] {
+            assert_eq!(
+                info(&usable, groups).await["obd"],
+                want_usable,
+                "{groups:?}"
+            );
+            assert_eq!(info(&bad, groups).await["obd"], want_bad, "{groups:?}");
+        }
+        assert!(info(&usable, Some("core")).await.get("obd").is_none());
+        // Never a value of the section.
+        assert!(!info(&bad, Some("obd")).await.to_string().contains("6015"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

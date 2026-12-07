@@ -181,7 +181,7 @@ Query parameters:
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
-| `groups` | string (CSV) | all | Any of `core`, `interfaces`, `disk`, `tunnel`, `gps`, `lte`, `infra`, or `all`. Unknown names are ignored. |
+| `groups` | string (CSV) | all | Any of `core`, `interfaces`, `disk`, `tunnel`, `gps`, `lte`, `infra`, `obd`, or `all`. Unknown names are ignored. |
 
 Response `200` — an object containing only the requested groups:
 
@@ -253,6 +253,25 @@ Response `200` — an object containing only the requested groups:
   For tests and benches, `SCTL_INFRA_TEST_STALL_SECS=<n>` in the agent's
   environment stops the monitor loop n seconds after it starts, with a
   warning in the log, so `rounds` stands still while the agent answers.
+- `obd`: the state of the config's `[obd]` section, the vehicle reader
+  (ADR-016), present only when the section is there. A section never fails
+  the agent: whatever it holds, the group says why the reader is off and
+  never quotes a value of it.
+
+  ```json
+  "obd": {"v": 1, "off": "config_invalid", "field": "adapter"}
+  ```
+
+  - `v`: 1.
+  - `off`: `not_built` in a build without the reader (every build but the
+    `mips_24kc` device server); `config_invalid`, with `field` naming the
+    key (`link`, `adapter`, or `obd` when the section is not a table);
+    `link_not_built` for `link = "j1939"`; `monitor_later` for a usable
+    section in the reader's build, which reads only when a person runs
+    `sctl obd`, since no monitor runs in this release.
+
+  An agent before 0.6.15 ignores `[obd]` and has no group. See
+  [`docs/config.md`](config.md#obd).
 
 Errors: none in practice (missing subsystems simply omit their group).
 

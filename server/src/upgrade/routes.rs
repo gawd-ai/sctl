@@ -70,6 +70,7 @@ pub fn context(state: &AppState) -> Result<Context, String> {
         hold_file: std::path::PathBuf::from(super::install::HOLD_PATH),
         running_version: crate::VERSION.to_string(),
         recovery_runs: Some(state.infra_digest.runs()),
+        instance: Some(state.instance.to_string()),
     })
 }
 
@@ -115,8 +116,13 @@ pub async fn post_upgrade(
     if current.in_flight() {
         // The helper may still be at it; when its lock is free it is gone
         // and the state is stale: clear it as helper_lost and go on.
-        let stage_dir = stage::stage_dir(&ctx, current.to_version.as_deref().unwrap_or(""));
-        if current.phase == Phase::Applying && super::apply::lock_is_free(&stage_dir) {
+        let helper_at_work = stage::helper_holds_lock(
+            ctx.install.as_ref(),
+            &ctx.state_dir,
+            current.from_version.as_deref(),
+            current.to_version.as_deref().unwrap_or(""),
+        );
+        if current.phase == Phase::Applying && !helper_at_work {
             state.upgrade.set(
                 current
                     .clone()

@@ -194,8 +194,46 @@ relay keeps a version and its mirror until no ramboot unit may still roll back
 to it (the one before the version every ramboot unit runs). Removing a bundle
 (`rundev.sh relay artifacts <host> delete <version>`) is an operations step the
 fleet's operations doc owns. Staging never trusts a cached file by its size: a
-file already at the destination is kept when its SHA-256 is the manifest's,
-dropped when it is at least as large and different, resumed when smaller.
+file already in the version's stage is kept when its SHA-256 is the manifest's,
+dropped when it is at least as large and different, resumed when smaller. A
+ramboot unit stages each version in a directory of its own,
+`<cache_dir>/stage/<version>/` (`/tmp/sctl/cache/stage/<version>/` by
+default), on the boot cache's filesystem and never under a name the boot
+fetcher reads, so a smaller file there can only be this version's own partial
+download (ADR-016 decision 10). The boot cache's own files are the payloads the
+unit runs: they are never resumed or dropped. One whose SHA-256 is the
+manifest's (a role the release did not change) is kept and nothing is
+fetched for it; the others are replaced by the staged files, each renamed onto
+its boot cache name once every file matched, just before the hand-off. Until
+then `/tmp`, which is RAM, holds both sets, and the helper's copy of the agent
+is made at that peak: the stage asks for the room for every byte still to
+fetch and for that copy, with `min_free_kb` kept free, once before the first
+byte, and its `no_space` names each part. A refusal for room, or one this code
+did not foresee (`internal`), removes the version's stage, so nothing stays
+pinned in RAM until the next request; a cut download keeps it, to resume, and
+so does a check that refused some files. The stages of other versions are
+removed, and so is what the stage of an agent before 0.6.15 left in the cache
+itself (its helper's copy of the binary, its plan, its log, its
+`ramboot.conf.new`, its lock) once no helper holds that lock. Once an
+upgrade's outcome is final, the agent removes that upgrade's stage whole as
+soon as no helper holds its lock (0.6.15): at start, when the state on flash
+names an outcome only a hand-off gives (`ok`, `rolled_back`, `needs_hands`),
+or when the start itself settles a helper that never reported; and when its
+watcher has seen the helper write its outcome, whatever it is, and the helper
+has let go of its lock (it exits right after it writes; the watcher waits at
+most 30 s). For an upgrade from a version below 0.6.15 that is what its helper
+left in the cache itself. A `needs_hands` stage keeps its `log`, a few KB, the
+helper's whole record for the person the outcome asks for (the state carries
+its last KiB); the next request, the version's next stage or a reboot removes
+it. A stage before the hand-off (a cut download, a check that refused some
+files) is kept, to resume, and so is a stage whose lock a helper holds, an
+upgrade `applying` included. The cache's payloads and the names the boot
+fetcher reads are never touched. Before, the stage stayed in RAM until the
+next request or a reboot: the helper's copy of the agent, its plan, its log
+and its conf, 9.5 MB on a bench RUT241, on units with as little as 12 MB
+free. On the other layouts the stage is on persistent storage and stays until
+the next request's sweep, as before: a rolled-back version's downloads there
+serve a retry with nothing to fetch.
 
 An agent with no `install.json` reports `layout: null` and refuses to upgrade
 ("no install.json: this device was installed before 0.6.7"). The last hand
@@ -375,11 +413,14 @@ finished state (the fleet does not need it; it is for a person at the box).
 2. **Fetch and verify the manifest**: signature against the embedded keys and
    `trust_keys`; `version` equals the requested one; `min_from_version`;
    the target's file list exists.
-3. **Fetch the artifacts** into the stage directory (`<state_dir>/upgrade/stage/`,
-   persistent storage, never `/tmp`, except on `ramboot` where the stage is the
-   boot cache in `/tmp/sctl/cache/`), one at a time, resumable with `Range`,
-   with a free-space check before each (the artifact's size plus
-   `min_free_kb`). SHA-256 checked on every file. A failure here ends as
+3. **Fetch the artifacts** into the version's stage directory
+   (`<state_dir>/upgrade/stage/<version>/`, persistent storage, never `/tmp`,
+   except on `ramboot` where the stage is `<cache_dir>/stage/<version>/`,
+   beside the boot cache in `/tmp/sctl/cache/`), one at a time, resumable with
+   `Range`, with a free-space check before each (the artifact's size plus
+   `min_free_kb`). SHA-256 checked on every file before the stage answers:
+   every file that fails is dropped, so the next request fetches it afresh,
+   and the refusal (`sha256_mismatch`) names them all. A failure here ends as
    `not_applied` with the reason; nothing on the device changed.
 4. **Prove the new binary runs** where the layout allows it: the raw binary (or
    the gunzipped payload in `/tmp`) is executed with `--version` and must print
@@ -395,14 +436,25 @@ finished state (the fleet does not need it; it is for a person at the box).
    it, and a run may be a power cycle between off and on. A run begun after
    the hand-off can still be cut, and the next start logs it with its
    outcome unknown; `sctl upgrade` from a shell is another process and does
-   not wait. Then the agent writes `phase: applying` to the state file,
+   not wait. On `ramboot`, each staged file is then renamed onto its boot
+   cache name (a rename that fails ends the request `not_applied`,
+   `internal`), so through the wait the cache holds the set `ramboot.conf`
+   names, and an agent respawned meanwhile starts from it with nothing to
+   fetch (0.6.15). Then the agent writes `phase: applying` to the state file,
    pushes it, and starts `helper upgrade-apply --stage <stage>` detached:
    its own session (`setsid`), stdio to the stage's `log`, and on the `systemd`
    layout through `systemd-run --collect --unit sctl-upgrade-<version>` so it
-   lives outside the service's cgroup. The agent does nothing more: the
-   helper owns the device from here.
+   lives outside the service's cgroup. The helper owns the device from here.
+   The plan names the `instance` of the agent the restart is to replace
+   (`instance_before`): the agent's own, or for `sctl upgrade` the one the
+   running agent's health gives, absent when it does not answer. The agent
+   then watches the state file until the helper writes its outcome: the
+   restart is to end it, and where it did not (0.6.15, ADR-016 decision 11),
+   it still reports what the helper wrote instead of `applying` for good.
 7. **The helper** (state machine in `server/src/upgrade/apply.rs`, log in
-   `<stage>/log`, state in `<state_dir>/upgrade/state.json`):
+   `<stage>/log`, state in `<state_dir>/upgrade/state.json`; on `ramboot` the
+   stage goes once the outcome is final, its `log` kept after `needs_hands`,
+   [above](#targets-and-layouts)):
    1. waits 2 s so the 202 and the push leave;
    2. verifies every staged file's SHA-256 again;
    3. moves the staged files into place (`rename` beside the target, then
@@ -413,23 +465,43 @@ finished state (the fleet does not need it; it is for a person at the box).
       `tunnel.connected: true`, **twice, 5 s apart, within 180 s**; each
       read of health ends within 5 s, connect to last byte (0.6.14), so a
       process that takes the connection and never ends its answer is one
-      failed read;
+      failed read. An answer whose `instance` is `instance_before` never
+      counts and starts the count again (0.6.15): it comes from the process
+      the restart was to replace;
    6. on success writes `phase: done, outcome: ok` and exits;
    7. otherwise restores the rollback set, restarts, waits for health once
-      more (any version) and writes `rolled_back` (with the log tail), or
-      `needs_hands` when even the restore did not come back.
+      more and writes `rolled_back` (with the log tail), or `needs_hands`
+      when even the restore did not come back. Back is the previous version
+      answering (0.6.15; any version before), never from `instance_before`
+      nor from a process that answered after the upgrade's restart, which
+      may be the version that failed, still running (0.6.15). When every
+      answer of a window came from a process its restart was to replace
+      (after the upgrade's restart, `instance_before`; after the
+      rollback's, that one or one the upgrade's restart started), the
+      outcome is `needs_hands` with the detail "the restart did not replace
+      the agent", never a quiet `rolled_back`; the rollback still runs, so
+      the previous files are in place.
 8. **The new agent** reads `state.json` at start. A state of `applying` with
    its own version means the helper's health check is under way: it reports
    `applying` and, when the helper writes `done`, reports that (the state file
    is watched, not polled: the helper touches it, the agent's watcher wakes).
-   An old agent that starts after a rollback finds `rolled_back` and reports
-   it. Whatever it finds, it reports on every connection until `DELETE
-   /api/upgrade` or the next request.
+   It looks for the helper's lock in the stage the upgrade route names: on
+   `ramboot` under the boot cache, and, for an upgrade from a version below
+   0.6.15 (the state's `from_version`), in the cache itself, where that
+   version's helper takes it; a stage that is not there, as after a
+   reboot emptied `/tmp`, holds no lock, and the state is settled by the
+   running version. An old agent that starts after a rollback finds
+   `rolled_back` and reports it. Whatever it finds, it reports on every
+   connection until `DELETE /api/upgrade` or the next request. On
+   `ramboot` it removes the stage of a settled upgrade once no helper holds
+   its lock, at start or once its watcher has seen the outcome (0.6.15).
 
 One upgrade at a time: the stage directory holds a `lock` (flock) taken by
-both the agent and the helper. A crashed helper leaves the lock free and
+both the agent and the helper. Looking at a lock never creates its file
+(0.6.15). A crashed helper leaves the lock free and
 `state.json` at `applying`; the next request clears it as `not_applied:
-helper_lost` before it starts.
+helper_lost` before it starts. A stage directory that is not there holds no
+lock: a ramboot unit's reboot empties its stage with `/tmp`.
 
 ## The `upgrade.state` push
 
@@ -461,7 +533,7 @@ and replayed after `net.state` and `infra.state`.
 | `done` | `ok` | The new version answered health twice with the tunnel up. |
 | `done` | `not_applied` | Refused or failed before anything moved; `reason` says why (`window_passed`, `no_clock`, `downgrade`, `no_install_json`, `no_artifact_for_target`, `below_min_from_version`, `manifest_unsigned`, `manifest_bad_signature`, `download_failed`, `sha256_mismatch`, `no_space`, `binary_does_not_run`, `helper_lost`, `held`). |
 | `done` | `rolled_back` | The new version did not pass health; the previous files are back and healthy. |
-| `done` | `needs_hands` | The restore did not come back healthy either; a person is needed. |
+| `done` | `needs_hands` | The restore did not come back healthy either, or a restart did not replace the agent (`detail`: "the restart did not replace the agent": after the upgrade's restart only the process that staged answered, or after the rollback's only that one or one the upgrade's restart started); a person is needed. |
 
 `running_version` is always the version of the agent that sent the message,
 which is how a collector tells "rolled back and the old one is talking" from
@@ -547,8 +619,8 @@ if the new process exits:
 |---|---|---|---|
 | `usr-bin` | `/etc/init.d/sctl restart`: procd stops the instance and registers it again | none | procd, 5 s later; procd stops trying after ten quick exits, each within an hour of its start, and after that nothing does |
 | `gz-tmp` | the same; the init checks the kill switch where it has one, the config, the payloads and free `/tmp`, removes `/tmp/sctl`, expands the payloads and registers the instance. The helper runs from the old binary, so the route asks for `restart_tmp_kb` plus that binary's size before it accepts | the XE300's reads it; the RUT241's has none | procd, 10 s later, without limit. If the init returns before it registers an instance, nothing does until the next boot |
-| `ramboot` under procd | the same; the wrapper expands the cached payloads and runs the agent, through the loader where there is one | read | procd, 30 s later, without limit, each time through the wrapper |
-| `ramboot` with no procd | the init's own `stop` and `start` of its supervisor loop | read, at start and at every respawn | the init's loop, 10 s later, until the kill switch exists |
+| `ramboot` under procd | the same, through the init's own `restart` since 0.6.15, which `rc.common`'s procd block leaves in place (it redefines only `start` and `stop`) and which runs procd's `stop` with TERM ignored, then procd's `start`, as `rc.common`'s `restart` does; the wrapper expands the cached payloads and runs the agent, through the loader where there is one | read | procd, 30 s later, without limit, each time through the wrapper |
+| `ramboot` with no procd | the init's own `restart` (0.6.15, ADR-016 decision 11): its `stop` ends the supervisor loop, then the agent, each proven gone (TERM, up to 5 s for the loop and 10 s for the agent, then KILL and up to 5 s more) before its pidfile is removed; a process still running is said on stderr, its pidfile kept, and `stop` returns 1. A loop still running keeps `start` from starting another: the restart starts nothing and returns 1. An agent still running with its loop gone does not leave the unit with none: the loop `start` starts waits for that agent to end, then starts it again, and the restart returns 1. Before, `rc.common`'s `restart` ran, whose `stop` removed the loop's pidfile whether or not it ended, and a loop that outlived it kept respawning its agent beside the next start's | read, at start and at every respawn | the init's loop, 10 s later, until the kill switch exists |
 | `systemd` | `systemctl restart <unit>`, from a transient unit | none | systemd, 5 s later, on a failed exit only; a unit with a start limit stays failed once it is reached |
 
 **The second run on `gz-tmp`.** There, and only there, when nothing answers
