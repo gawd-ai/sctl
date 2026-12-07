@@ -75,11 +75,17 @@ fi
 # The unit, in the scratch directory.
 mkdir -p "$T/etc" "$T/run" "$T/log"
 : > "$T/etc/ramboot.conf"
-ln -s "$(command -v sleep)" "$T/sctl-daemon"
-# Two more names for sleep, so that pids_of tells them from a daemon: a
-# loop that ends on TERM, and the parent of a process that outlives KILL.
-ln -s "$(command -v sleep)" "$T/old-loop"
-ln -s "$(command -v sleep)" "$T/stuck-parent"
+# Stand-ins named by their paths, so that pids_of tells them apart: the
+# daemon, a loop that ends on TERM, and the parent of a process that
+# outlives KILL. Each sleeps its first argument, keeps a TERM it was started
+# ignoring, and never reaps a child it did not wait for (a shell would). Perl,
+# not `sleep` under another name: a multicall coreutils (uutils, on the
+# runner since its image moved) refuses a name that is not its own.
+PERL=$(command -v perl) || { echo "perl is required for the stand-ins" >&2; exit 1; }
+for name in sctl-daemon old-loop stuck-parent; do
+    printf '#!%s\nsleep $ARGV[0];\n' "$PERL" > "$T/$name"
+    chmod 0755 "$T/$name"
+done
 printf '#!/bin/sh\nexec %s/sctl-daemon 3600\n' "$T" > "$T/etc/ramboot.sh"
 chmod 0755 "$T/etc/ramboot.sh"
 
